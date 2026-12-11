@@ -1,8 +1,8 @@
-# 실사와 Midjourney 구분
+# 실사와 Synthbuster 구분
 
-RAISE TIFF(실사)와 Synthbuster Midjourney v5(AI)를 구분하는 작은 CNN입니다. 스크립트는 데이터를 받지 않습니다. 실사 폴더와 AI 폴더 경로를 직접 넘깁니다.
+RAISE TIFF(실사)와 Synthbuster `fake` 폴더(AI)를 구분하는 작은 CNN입니다. `fake` 아래 dalle3, firefly, stable-diffusion-xl, midjourney-v5 같은 하위 폴더는 모두 같은 AI 클래스입니다. 스크립트는 데이터를 받지 않습니다. 실사 폴더와 AI 폴더 경로를 직접 넘깁니다.
 
-높은 검증 정확도는 이 전처리(짧은 변 기준 중앙 정사각 자르기, 512 바이리니어 리사이즈, JPEG 품질 90, RGB와 고정 가우시안 고주파 잔차)를 거친 RAISE와 Midjourney v5 쌍에만 해당합니다.
+높은 검증 정확도는 이 전처리(짧은 변 기준 중앙 정사각 자르기, 512 바이리니어 리사이즈, JPEG 품질 90, RGB와 고정 가우시안 고주파 잔차)를 거친 RAISE와 이 fake 폴더(하위 폴더 전체) 쌍에만 해당합니다.
 
 ## 설치
 
@@ -14,10 +14,10 @@ python -m pip install -r requirements.txt
 
 ## 학습
 
-`--real`은 RAISE TIFF를 받아 둔 폴더입니다. 그 경로는 사용하는 컴퓨터마다 다릅니다. `--ai` 예시는 Synthbuster Midjourney v5 폴더입니다.
+`--real`은 RAISE TIFF를 받아 둔 폴더입니다. 그 경로는 사용하는 컴퓨터마다 다릅니다. `--ai` 예시는 Synthbuster fake 폴더입니다. 그 폴더는 하위 폴더까지 읽고, 그 안의 이미지는 모두 AI 하나입니다.
 
 ```bat
-python train.py --real "RAISE TIFF를 받은 폴더" --ai "C:\Users\dongj\synthbuster\orig\fake\midjourney-v5"
+python train.py --real "RAISE TIFF를 받은 폴더" --ai "C:\Users\dongj\synthbuster\orig\fake"
 ```
 
 장수가 다르면 많은 쪽을 적은 쪽에 맞춘 뒤, 시드 42로 클래스마다 80/10/10으로 나눕니다. Adam 학습률 0.001, 배치 8, 최대 15에폭입니다. 검증 손실이 3에폭 연속으로 줄지 않으면 멈추고, 검증 손실이 가장 낮은 가중치를 `checkpoints/best.pt`에 저장합니다. 미리 학습된 가중치는 없습니다.
@@ -32,7 +32,7 @@ python -m pip install jupyter
 jupyter notebook train.ipynb
 ```
 
-노트북은 위에서부터 실행합니다. 경로 칸의 실사 폴더는 RAISE TIFF를 받아 둔 폴더로 바꿉니다. AI 폴더 예시는 `C:\Users\dongj\synthbuster\orig\fake\midjourney-v5`입니다. 마지막 칸에 이미지 한 장의 경로를 넣으면 `실사` 또는 `AI 생성`만 출력합니다. 전처리, 모델, 학습 규칙은 `train.py`와 같습니다.
+노트북은 위에서부터 실행합니다. 경로 칸의 실사 폴더는 RAISE TIFF를 받아 둔 폴더로 바꿉니다. AI 폴더 예시는 `C:\Users\dongj\synthbuster\orig\fake`입니다. 마지막 칸에 이미지 한 장의 경로를 넣으면 `실사` 또는 `AI 생성`만 출력합니다. 전처리, 모델, 학습 규칙은 `train.py`와 같습니다.
 
 ## 예측
 

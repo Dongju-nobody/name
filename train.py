@@ -1,9 +1,10 @@
-"""Train a from-scratch CNN on local RAISE TIFFs vs Synthbuster Midjourney v5.
+"""Train a from-scratch CNN on local RAISE TIFFs vs Synthbuster fake images.
 
+The AI folder is scanned recursively. Every file under it is one AI class.
 This script does not download data. Pass the two folders on the command line.
 
 Example (Windows):
-    python train.py --real "RAISE TIFF를 받은 폴더" --ai "C:\\Users\\dongj\\synthbuster\\orig\\fake\\midjourney-v5"
+    python train.py --real "RAISE TIFF를 받은 폴더" --ai "C:\\Users\\dongj\\synthbuster\\orig\\fake"
 """
 
 from __future__ import annotations
@@ -205,9 +206,18 @@ def run_training(real_dir: Path | str, ai_dir: Path | str) -> None:
     """
     set_seed(SEED)
     real_paths = list_images(Path(real_dir))
-    ai_paths = list_images(Path(ai_dir))
+    ai_dir_path = Path(ai_dir)
+    # One AI label for every image under this tree, including dalle3, firefly, and stable-diffusion-xl.
+    ai_paths = list_images(ai_dir_path)
     n_real = len(real_paths)
     n_ai = len(ai_paths)
+    ai_subfolders = sorted(
+        {
+            path.relative_to(ai_dir_path).parts[0]
+            for path in ai_paths
+            if len(path.relative_to(ai_dir_path).parts) > 1
+        }
+    )
     per_class = min(n_real, n_ai)
     splits = build_splits(real_paths, ai_paths, SEED)
 
@@ -215,6 +225,8 @@ def run_training(real_dir: Path | str, ai_dir: Path | str) -> None:
     print(f"device: {device}", flush=True)
     print(f"real images: {n_real}", flush=True)
     print(f"ai images: {n_ai}", flush=True)
+    if ai_subfolders:
+        print(f"ai subfolders, one class: {', '.join(ai_subfolders)}", flush=True)
     if n_real != n_ai:
         larger = "real" if n_real > n_ai else "ai"
         print(f"subsampled {larger} from {max(n_real, n_ai)} down to {per_class}", flush=True)
@@ -275,14 +287,14 @@ def run_training(real_dir: Path | str, ai_dir: Path | str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Train a small CNN to separate RAISE photos from Midjourney v5 images."
+        description="Train a small CNN to separate RAISE photos from AI images in a folder tree."
     )
     parser.add_argument("--real", required=True, type=Path, help="Folder of RAISE TIFF real photos")
     parser.add_argument(
         "--ai",
         required=True,
         type=Path,
-        help="Folder of Synthbuster Midjourney v5 images",
+        help="AI image folder, scanned recursively as one class",
     )
     args = parser.parse_args()
     run_training(args.real, args.ai)

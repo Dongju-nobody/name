@@ -38,10 +38,16 @@ GAUSSIAN_KERNEL = _gaussian_kernel()
 
 
 def list_images(folder: Path) -> list[Path]:
+    """Every image in this folder and all subfolders, as one list.
+
+    Subfolder names are not classes. For the AI folder, dalle3, firefly,
+    stable-diffusion-xl, midjourney-v5, and the rest share one label.
+    """
     folder = folder.expanduser()
     if not folder.is_dir():
         raise SystemExit(f"Not a folder: {folder}")
     images: list[Path] = []
+    # rglob walks the whole tree, not only the top folder.
     for path in folder.rglob("*"):
         relative = path.relative_to(folder)
         if any(part.startswith(".") for part in relative.parts):
