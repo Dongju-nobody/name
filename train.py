@@ -198,22 +198,14 @@ def class_count(samples: list[tuple[Path, float]], label: float) -> int:
     return sum(1 for _, sample_label in samples if sample_label == label)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Train a small CNN to separate RAISE photos from Midjourney v5 images."
-    )
-    parser.add_argument("--real", required=True, type=Path, help="Folder of RAISE TIFF real photos")
-    parser.add_argument(
-        "--ai",
-        required=True,
-        type=Path,
-        help="Folder of Synthbuster Midjourney v5 images",
-    )
-    args = parser.parse_args()
+def run_training(real_dir: Path | str, ai_dir: Path | str) -> None:
+    """Train on the two folders and save checkpoints/best.pt.
 
+    train.py and train.ipynb both call this, so the split, optimizer, and early stop match.
+    """
     set_seed(SEED)
-    real_paths = list_images(args.real)
-    ai_paths = list_images(args.ai)
+    real_paths = list_images(Path(real_dir))
+    ai_paths = list_images(Path(ai_dir))
     n_real = len(real_paths)
     n_ai = len(ai_paths)
     per_class = min(n_real, n_ai)
@@ -279,6 +271,21 @@ def main() -> None:
     test_loss, test_metrics = evaluate(model, test_loader, criterion, device)
     print(f"test_loss {test_loss:.4f}  {format_metrics(test_metrics)}", flush=True)
     print(f"saved {CHECKPOINT_PATH}", flush=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Train a small CNN to separate RAISE photos from Midjourney v5 images."
+    )
+    parser.add_argument("--real", required=True, type=Path, help="Folder of RAISE TIFF real photos")
+    parser.add_argument(
+        "--ai",
+        required=True,
+        type=Path,
+        help="Folder of Synthbuster Midjourney v5 images",
+    )
+    args = parser.parse_args()
+    run_training(args.real, args.ai)
 
 
 if __name__ == "__main__":

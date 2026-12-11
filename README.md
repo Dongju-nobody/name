@@ -22,6 +22,18 @@ python train.py --real "RAISE TIFF를 받은 폴더" --ai "C:\Users\dongj\synthb
 
 장수가 다르면 많은 쪽을 적은 쪽에 맞춘 뒤, 시드 42로 클래스마다 80/10/10으로 나눕니다. Adam 학습률 0.001, 배치 8, 최대 15에폭입니다. 검증 손실이 3에폭 연속으로 줄지 않으면 멈추고, 검증 손실이 가장 낮은 가중치를 `checkpoints/best.pt`에 저장합니다. 미리 학습된 가중치는 없습니다.
 
+## Jupyter
+
+같은 학습을 노트북에서 하려면 이 폴더에서 `train.ipynb`를 엽니다.
+
+```bat
+python -m pip install -r requirements.txt
+python -m pip install jupyter
+jupyter notebook train.ipynb
+```
+
+노트북은 위에서부터 실행합니다. 경로 칸의 실사 폴더는 RAISE TIFF를 받아 둔 폴더로 바꿉니다. AI 폴더 예시는 `C:\Users\dongj\synthbuster\orig\fake\midjourney-v5`입니다. 마지막 칸에 이미지 한 장의 경로를 넣으면 `실사` 또는 `AI 생성`만 출력합니다. 전처리, 모델, 학습 규칙은 `train.py`와 같습니다.
+
 ## 예측
 
 학습과 같은 전처리와 같은 고정 잔차를 씁니다.

@@ -23,21 +23,27 @@ def print_label(label: str) -> None:
         sys.stdout.buffer.flush()
 
 
+def predict_label(image_path: Path | str) -> str:
+    """Return 실사 or AI 생성. predict.py and the notebook both use this."""
+    path = Path(image_path).expanduser()
+    if not path.is_file():
+        raise SystemExit(f"Not an image file: {path}")
+    device = pick_device()
+    model = load_checkpoint(CHECKPOINT_PATH, device)
+    inputs = load_input(path).unsqueeze(0).to(device)
+    with torch.no_grad():
+        logit = model(inputs)
+        probability_ai = torch.sigmoid(logit).item()
+    if probability_ai >= 0.5:
+        return "AI 생성"
+    return "실사"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Classify one image as real or AI.")
     parser.add_argument("image", type=Path)
     args = parser.parse_args()
-    image_path = args.image.expanduser()
-    if not image_path.is_file():
-        raise SystemExit(f"Not an image file: {image_path}")
-
-    device = pick_device()
-    model = load_checkpoint(CHECKPOINT_PATH, device)
-    inputs = load_input(image_path).unsqueeze(0).to(device)
-    with torch.no_grad():
-        logit = model(inputs)
-        probability_ai = torch.sigmoid(logit).item()
-    print_label("AI 생성" if probability_ai >= 0.5 else "실사")
+    print_label(predict_label(args.image))
 
 
 if __name__ == "__main__":
