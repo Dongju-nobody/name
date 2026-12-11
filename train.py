@@ -19,7 +19,7 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
 from model import CHECKPOINT_PATH, RealAiNet, load_checkpoint, pick_device, save_checkpoint
-from preprocess import list_images, load_input
+from preprocess import drop_unreadable, list_images, load_input
 
 SEED = 42
 MAX_EPOCHS = 15
@@ -43,11 +43,14 @@ def set_seed(seed: int = SEED) -> None:
 
 def build_splits(
     real_paths: list[Path], ai_paths: list[Path], seed: int = SEED
-) -> dict[str, list[tuple[Path, float]]]:
-    """Subsample the larger class to the smaller, then stratified 80/10/10."""
+) -> dict[str, list]:
+    """Drop unreadable files, subsample the larger class, then stratified 80/10/10.
+
+    Each skipped path is printed once here, before any epoch starts.
+    """
     rng = random.Random(seed)
-    real_paths = sorted(real_paths, key=lambda path: str(path).lower())
-    ai_paths = sorted(ai_paths, key=lambda path: str(path).lower())
+    real_paths = drop_unreadable(sorted(real_paths, key=lambda path: str(path).lower()))
+    ai_paths = drop_unreadable(sorted(ai_paths, key=lambda path: str(path).lower()))
     rng.shuffle(real_paths)
     rng.shuffle(ai_paths)
     count = min(len(real_paths), len(ai_paths))
@@ -81,6 +84,8 @@ def build_splits(
         "train": real_train + ai_train,
         "val": real_val + ai_val,
         "test": real_test + ai_test,
+        "real_readable": real_paths,
+        "ai_readable": ai_paths,
     }
 
 
@@ -205,10 +210,13 @@ def run_training(real_dir: Path | str, ai_dir: Path | str) -> None:
     train.py and train.ipynb both call this, so the split, optimizer, and early stop match.
     """
     set_seed(SEED)
-    real_paths = list_images(Path(real_dir))
     ai_dir_path = Path(ai_dir)
+    listed_real = list_images(Path(real_dir))
     # One AI label for every image under this tree, including dalle3, firefly, and stable-diffusion-xl.
-    ai_paths = list_images(ai_dir_path)
+    listed_ai = list_images(ai_dir_path)
+    splits = build_splits(listed_real, listed_ai, SEED)
+    real_paths = splits["real_readable"]
+    ai_paths = splits["ai_readable"]
     n_real = len(real_paths)
     n_ai = len(ai_paths)
     ai_subfolders = sorted(
@@ -219,7 +227,6 @@ def run_training(real_dir: Path | str, ai_dir: Path | str) -> None:
         }
     )
     per_class = min(n_real, n_ai)
-    splits = build_splits(real_paths, ai_paths, SEED)
 
     device = pick_device()
     print(f"device: {device}", flush=True)

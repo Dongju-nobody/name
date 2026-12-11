@@ -24,13 +24,21 @@ def print_label(label: str) -> None:
 
 
 def predict_label(image_path: Path | str) -> str:
-    """Return 실사 or AI 생성. predict.py and the notebook both use this."""
+    """Return 실사 or AI 생성. predict.py and the notebook both use this.
+
+    An unreadable file is skipped: its path is printed once and no label is returned.
+    """
     path = Path(image_path).expanduser()
     if not path.is_file():
         raise SystemExit(f"Not an image file: {path}")
+    try:
+        inputs = load_input(path)
+    except Exception:
+        print(f"skipped {path}", flush=True)
+        raise SystemExit(1) from None
     device = pick_device()
     model = load_checkpoint(CHECKPOINT_PATH, device)
-    inputs = load_input(path).unsqueeze(0).to(device)
+    inputs = inputs.unsqueeze(0).to(device)
     with torch.no_grad():
         logit = model(inputs)
         probability_ai = torch.sigmoid(logit).item()

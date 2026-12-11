@@ -8,6 +8,7 @@ one fixed high-frequency residual channel.
 from __future__ import annotations
 
 import io
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -116,11 +117,29 @@ def preprocess_pil(image: Image.Image) -> torch.Tensor:
 
 
 def load_input(path: Path) -> torch.Tensor:
-    try:
+    """Decode one image. Raises if the file is truncated or otherwise unreadable."""
+    with warnings.catch_warnings():
+        # A truncated TIFF can warn and then raise. The caller prints the path once.
+        warnings.simplefilter("ignore", UserWarning)
         with Image.open(path) as image:
             oriented = ImageOps.exif_transpose(image)
             if oriented is None:
-                raise RuntimeError("EXIF transpose returned no image")
+                raise OSError(f"Could not decode {path}")
             return preprocess_pil(oriented)
-    except Exception as exc:
-        raise RuntimeError(f"Could not read {path}: {exc}") from exc
+
+
+def drop_unreadable(paths: list[Path]) -> list[Path]:
+    """Open every file the way training does, drop failures, print each path once."""
+    kept: list[Path] = []
+    reported: set[str] = set()
+    for path in paths:
+        try:
+            load_input(path)
+        except Exception:
+            key = str(path)
+            if key not in reported:
+                print(f"skipped {path}", flush=True)
+                reported.add(key)
+            continue
+        kept.append(path)
+    return kept
