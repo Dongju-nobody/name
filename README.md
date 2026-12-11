@@ -1,1 +1,33 @@
-# name
+# 실사와 Midjourney 구분
+
+RAISE TIFF(실사)와 Synthbuster Midjourney v5(AI)를 구분하는 작은 CNN입니다. 스크립트는 데이터를 받지 않습니다. 실사 폴더와 AI 폴더 경로를 직접 넘깁니다.
+
+높은 검증 정확도는 이 전처리(짧은 변 기준 중앙 정사각 자르기, 512 바이리니어 리사이즈, JPEG 품질 90, RGB와 고정 가우시안 고주파 잔차)를 거친 RAISE와 Midjourney v5 쌍에만 해당합니다.
+
+## 설치
+
+Windows, Python 3.14. CUDA를 쓸 수 있으면 GPU로, 없으면 CPU로 학습하고 예측합니다.
+
+```bat
+python -m pip install -r requirements.txt
+```
+
+## 학습
+
+`--real`은 RAISE TIFF를 받아 둔 폴더입니다. 그 경로는 사용하는 컴퓨터마다 다릅니다. `--ai` 예시는 Synthbuster Midjourney v5 폴더입니다.
+
+```bat
+python train.py --real "RAISE TIFF를 받은 폴더" --ai "C:\Users\dongj\synthbuster\orig\fake\midjourney-v5"
+```
+
+장수가 다르면 많은 쪽을 적은 쪽에 맞춘 뒤, 시드 42로 클래스마다 80/10/10으로 나눕니다. Adam 학습률 0.001, 배치 8, 최대 15에폭입니다. 검증 손실이 3에폭 연속으로 줄지 않으면 멈추고, 검증 손실이 가장 낮은 가중치를 `checkpoints/best.pt`에 저장합니다. 미리 학습된 가중치는 없습니다.
+
+## 예측
+
+학습과 같은 전처리와 같은 고정 잔차를 씁니다.
+
+```bat
+python predict.py image.jpg
+```
+
+출력은 `실사` 또는 `AI 생성`입니다.

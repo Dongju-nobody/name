@@ -1,0 +1,285 @@
+"""Train a from-scratch CNN on local RAISE TIFFs vs Synthbuster Midjourney v5.
+
+This script does not download data. Pass the two folders on the command line.
+
+Example (Windows):
+    python train.py --real "RAISE TIFF를 받은 폴더" --ai "C:\\Users\\dongj\\synthbuster\\orig\\fake\\midjourney-v5"
+"""
+
+from __future__ import annotations
+
+import argparse
+import random
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch import nn
+from torch.utils.data import DataLoader, Dataset
+
+from model import CHECKPOINT_PATH, RealAiNet, load_checkpoint, pick_device, save_checkpoint
+from preprocess import list_images, load_input
+
+SEED = 42
+MAX_EPOCHS = 15
+BATCH_SIZE = 8
+LEARNING_RATE = 1e-3
+EARLY_STOP_PATIENCE = 3
+# Label 1 is AI. Sigmoid(logit) is P(AI). A probability of 0.5 or higher is "AI 생성".
+AI_LABEL = 1.0
+REAL_LABEL = 0.0
+
+
+def set_seed(seed: int = SEED) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+
+def build_splits(
+    real_paths: list[Path], ai_paths: list[Path], seed: int = SEED
+) -> dict[str, list[tuple[Path, float]]]:
+    """Subsample the larger class to the smaller, then stratified 80/10/10."""
+    rng = random.Random(seed)
+    real_paths = sorted(real_paths, key=lambda path: str(path).lower())
+    ai_paths = sorted(ai_paths, key=lambda path: str(path).lower())
+    rng.shuffle(real_paths)
+    rng.shuffle(ai_paths)
+    count = min(len(real_paths), len(ai_paths))
+    if count == 0:
+        raise SystemExit("Both folders need at least one image.")
+    real_kept = real_paths[:count]
+    ai_kept = ai_paths[:count]
+
+    def split_class(paths: list[Path], label: float) -> tuple[list[tuple[Path, float]], ...]:
+        ordered = list(paths)
+        rng.shuffle(ordered)
+        total = len(ordered)
+        n_train = (total * 80) // 100
+        n_val = (total * 10) // 100
+        n_test = total - n_train - n_val
+        if n_train == 0 or n_val == 0 or n_test == 0:
+            raise SystemExit(
+                f"After balancing, each class has {total} images. "
+                "Need at least 10 per class so train, val, and test are all non-empty."
+            )
+        pairs = [(path, label) for path in ordered]
+        return (
+            pairs[:n_train],
+            pairs[n_train : n_train + n_val],
+            pairs[n_train + n_val :],
+        )
+
+    real_train, real_val, real_test = split_class(real_kept, REAL_LABEL)
+    ai_train, ai_val, ai_test = split_class(ai_kept, AI_LABEL)
+    return {
+        "train": real_train + ai_train,
+        "val": real_val + ai_val,
+        "test": real_test + ai_test,
+    }
+
+
+class ImageSamples(Dataset):
+    def __init__(self, samples: list[tuple[Path, float]]) -> None:
+        self.samples = samples
+
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
+        path, label = self.samples[index]
+        return load_input(path), torch.tensor(label, dtype=torch.float32)
+
+
+def make_loader(samples: list[tuple[Path, float]], shuffle: bool, generator: torch.Generator | None) -> DataLoader:
+    return DataLoader(
+        ImageSamples(samples),
+        batch_size=BATCH_SIZE,
+        shuffle=shuffle,
+        num_workers=0,
+        generator=generator if shuffle else None,
+        pin_memory=torch.cuda.is_available(),
+    )
+
+
+def accumulate_metrics(logits: torch.Tensor, labels: torch.Tensor, counts: dict[str, int]) -> None:
+    # Sigmoid only here. The loss sees raw logits.
+    predicted_ai = torch.sigmoid(logits) >= 0.5
+    actual_ai = labels >= 0.5
+    counts["total"] += int(labels.numel())
+    counts["correct"] += int((predicted_ai == actual_ai).sum().item())
+    counts["ai_total"] += int(actual_ai.sum().item())
+    counts["real_total"] += int((~actual_ai).sum().item())
+    counts["ai_as_real"] += int((actual_ai & ~predicted_ai).sum().item())
+    counts["real_as_ai"] += int((~actual_ai & predicted_ai).sum().item())
+
+
+def rates(counts: dict[str, int]) -> dict[str, float | int]:
+    total = counts["total"]
+    ai_total = counts["ai_total"]
+    real_total = counts["real_total"]
+    return {
+        "accuracy": counts["correct"] / total if total else float("nan"),
+        "false_real_rate": counts["ai_as_real"] / ai_total if ai_total else float("nan"),
+        "false_ai_rate": counts["real_as_ai"] / real_total if real_total else float("nan"),
+        "ai_as_real": counts["ai_as_real"],
+        "ai_total": ai_total,
+        "real_as_ai": counts["real_as_ai"],
+        "real_total": real_total,
+    }
+
+
+def format_metrics(metrics: dict[str, float | int]) -> str:
+    return (
+        f"accuracy {metrics['accuracy']:.4f}  "
+        f"false_real_rate {metrics['false_real_rate']:.4f} "
+        f"({metrics['ai_as_real']}/{metrics['ai_total']})  "
+        f"false_ai_rate {metrics['false_ai_rate']:.4f} "
+        f"({metrics['real_as_ai']}/{metrics['real_total']})"
+    )
+
+
+def train_one_epoch(
+    model: RealAiNet,
+    loader: DataLoader,
+    criterion: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    device: torch.device,
+) -> float:
+    model.train()
+    total_loss = 0.0
+    total_count = 0
+    for inputs, labels in loader:
+        inputs = inputs.to(device, non_blocking=True)
+        labels = labels.to(device, non_blocking=True)
+        optimizer.zero_grad(set_to_none=True)
+        logits = model(inputs)
+        loss = criterion(logits, labels)
+        loss.backward()
+        optimizer.step()
+        batch = int(labels.shape[0])
+        total_loss += loss.item() * batch
+        total_count += batch
+    return total_loss / total_count
+
+
+@torch.no_grad()
+def evaluate(
+    model: RealAiNet, loader: DataLoader, criterion: nn.Module, device: torch.device
+) -> tuple[float, dict[str, float | int]]:
+    model.eval()
+    total_loss = 0.0
+    total_count = 0
+    counts = {
+        "total": 0,
+        "correct": 0,
+        "ai_total": 0,
+        "real_total": 0,
+        "ai_as_real": 0,
+        "real_as_ai": 0,
+    }
+    for inputs, labels in loader:
+        inputs = inputs.to(device, non_blocking=True)
+        labels = labels.to(device, non_blocking=True)
+        logits = model(inputs)
+        loss = criterion(logits, labels)
+        batch = int(labels.shape[0])
+        total_loss += loss.item() * batch
+        total_count += batch
+        accumulate_metrics(logits, labels, counts)
+    return total_loss / total_count, rates(counts)
+
+
+def class_count(samples: list[tuple[Path, float]], label: float) -> int:
+    return sum(1 for _, sample_label in samples if sample_label == label)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Train a small CNN to separate RAISE photos from Midjourney v5 images."
+    )
+    parser.add_argument("--real", required=True, type=Path, help="Folder of RAISE TIFF real photos")
+    parser.add_argument(
+        "--ai",
+        required=True,
+        type=Path,
+        help="Folder of Synthbuster Midjourney v5 images",
+    )
+    args = parser.parse_args()
+
+    set_seed(SEED)
+    real_paths = list_images(args.real)
+    ai_paths = list_images(args.ai)
+    n_real = len(real_paths)
+    n_ai = len(ai_paths)
+    per_class = min(n_real, n_ai)
+    splits = build_splits(real_paths, ai_paths, SEED)
+
+    device = pick_device()
+    print(f"device: {device}", flush=True)
+    print(f"real images: {n_real}", flush=True)
+    print(f"ai images: {n_ai}", flush=True)
+    if n_real != n_ai:
+        larger = "real" if n_real > n_ai else "ai"
+        print(f"subsampled {larger} from {max(n_real, n_ai)} down to {per_class}", flush=True)
+    print(f"balanced per class: {per_class}", flush=True)
+    for name in ("train", "val", "test"):
+        samples = splits[name]
+        print(
+            f"{name}: {class_count(samples, REAL_LABEL)} real, {class_count(samples, AI_LABEL)} ai",
+            flush=True,
+        )
+
+    generator = torch.Generator()
+    generator.manual_seed(SEED)
+    train_loader = make_loader(splits["train"], shuffle=True, generator=generator)
+    val_loader = make_loader(splits["val"], shuffle=False, generator=None)
+    test_loader = make_loader(splits["test"], shuffle=False, generator=None)
+
+    model = RealAiNet().to(device)
+    parameter_count = sum(parameter.numel() for parameter in model.parameters())
+    print(f"parameters: {parameter_count}", flush=True)
+    # Logits in, no sigmoid inside the loss.
+    criterion = nn.BCEWithLogitsLoss()
+    optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE)
+
+    best_loss = float("inf")
+    stale_epochs = 0
+    best_epoch = 0
+    for epoch in range(1, MAX_EPOCHS + 1):
+        train_loss = train_one_epoch(model, train_loader, criterion, optimizer, device)
+        val_loss, val_metrics = evaluate(model, val_loader, criterion, device)
+        print(
+            f"epoch {epoch}/{MAX_EPOCHS}  train_loss {train_loss:.4f}  "
+            f"val_loss {val_loss:.4f}  {format_metrics(val_metrics)}",
+            flush=True,
+        )
+        if val_loss < best_loss:
+            best_loss = val_loss
+            best_epoch = epoch
+            stale_epochs = 0
+            save_checkpoint(model, CHECKPOINT_PATH)
+        else:
+            stale_epochs += 1
+            if stale_epochs >= EARLY_STOP_PATIENCE:
+                print(
+                    f"early stop at epoch {epoch} (best val_loss {best_loss:.4f} at epoch {best_epoch})",
+                    flush=True,
+                )
+                break
+
+    if best_epoch == 0:
+        raise SystemExit("No checkpoint was saved because validation loss was never finite.")
+    print(f"best val_loss {best_loss:.4f} at epoch {best_epoch}", flush=True)
+    model = load_checkpoint(CHECKPOINT_PATH, device)
+    test_loss, test_metrics = evaluate(model, test_loader, criterion, device)
+    print(f"test_loss {test_loss:.4f}  {format_metrics(test_metrics)}", flush=True)
+    print(f"saved {CHECKPOINT_PATH}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

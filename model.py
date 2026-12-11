@@ -1,0 +1,75 @@
+"""Small conv/pool network for real vs Midjourney.
+
+Input is 4x512x512. Stride-2 convolutions and max pools shrink 512 quickly
+so a batch of 8 fits in 8GB of VRAM. The module returns logits. Sigmoid is
+applied only for metrics and prediction, because the loss is BCEWithLogitsLoss.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+
+CHECKPOINT_PATH = Path(__file__).resolve().parent / "checkpoints" / "best.pt"
+
+# After conv stride 2, pool, conv stride 2, pool, two stride-2 convs, pool:
+# 512 -> 256 -> 128 -> 64 -> 32 -> 16 -> 8 -> 4.
+FEATURE_CHANNELS = 64
+FEATURE_SIZE = 4
+
+
+class RealAiNet(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.backbone = nn.Sequential(
+            nn.Conv2d(4, 16, kernel_size=3, stride=2, padding=1),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(kernel_size=2),
+            nn.Conv2d(16, 32, kernel_size=3, stride=2, padding=1),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(kernel_size=2),
+            nn.Conv2d(32, FEATURE_CHANNELS, kernel_size=3, stride=2, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(FEATURE_CHANNELS, FEATURE_CHANNELS, kernel_size=3, stride=2, padding=1),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(kernel_size=2),
+        )
+        self.head = nn.Sequential(
+            nn.Flatten(),
+            nn.Linear(FEATURE_CHANNELS * FEATURE_SIZE * FEATURE_SIZE, 128),
+            nn.Dropout(p=0.3),
+            nn.Linear(128, 1),
+        )
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        # (N,) logits. Do not run sigmoid here.
+        return self.head(self.backbone(inputs)).squeeze(1)
+
+
+def pick_device() -> torch.device:
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+
+def save_checkpoint(model: RealAiNet, path: Path = CHECKPOINT_PATH) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
+    temporary = path.parent / f"{path.name}.tmp"
+    torch.save(state, temporary)
+    temporary.replace(path)
+
+
+def load_checkpoint(path: Path, device: torch.device) -> RealAiNet:
+    if not path.is_file():
+        raise SystemExit(f"Checkpoint not found: {path}")
+    model = RealAiNet().to(device)
+    try:
+        state = torch.load(path, map_location=device, weights_only=True)
+    except TypeError:
+        state = torch.load(path, map_location=device)
+    model.load_state_dict(state)
+    model.eval()
+    return model
