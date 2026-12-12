@@ -23,6 +23,7 @@ from model import (
     REGION_SIZE,
     RealAiNet,
     assert_finite_region_loss,
+    backward_winning_windows,
     image_logits,
     load_checkpoint,
     non_blocking_for,
@@ -301,12 +302,11 @@ def train_one_epoch(
         inputs = inputs.to(device, non_blocking=non_blocking)
         labels = labels.to(device, non_blocking=non_blocking)
         optimizer.zero_grad(set_to_none=True)
-        logits = image_logits(model, inputs)
-        loss = criterion(logits, labels)
-        loss.backward()
+        # One winning window at a time. On DirectML that backward runs on CPU.
+        loss_value = backward_winning_windows(model, inputs, labels, criterion)
         optimizer.step()
         batch = int(labels.shape[0])
-        total_loss += loss.item() * batch
+        total_loss += loss_value * batch
         total_count += batch
     return total_loss / total_count
 
