@@ -9,6 +9,7 @@ BCEWithLogitsLoss.
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 
 import torch
@@ -73,12 +74,42 @@ def non_blocking_for(device: torch.device) -> bool:
     return device.type != "privateuseone"
 
 
-def save_checkpoint(model: RealAiNet, path: Path = CHECKPOINT_PATH) -> None:
+def _checkpoint_state(model: RealAiNet) -> dict[str, torch.Tensor]:
+    return {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
+
+
+def _write_checkpoint(state: dict[str, torch.Tensor], path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
     temporary = path.parent / f"{path.name}.tmp"
     torch.save(state, temporary)
     temporary.replace(path)
+
+
+def new_run_checkpoint_path(folder: Path | None = None, now: datetime | None = None) -> Path:
+    """One new checkpoints/run-YYYYMMDD-HHMMSS.pt per training run.
+
+    If that name already exists, add a numeric suffix instead of overwriting it.
+    """
+    folder = CHECKPOINT_PATH.parent if folder is None else folder
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = (datetime.now() if now is None else now).strftime("%Y%m%d-%H%M%S")
+    path = folder / f"run-{stamp}.pt"
+    extra = 2
+    while path.exists():
+        path = folder / f"run-{stamp}-{extra}.pt"
+        extra += 1
+    return path
+
+
+def save_checkpoint(model: RealAiNet, path: Path = CHECKPOINT_PATH) -> None:
+    _write_checkpoint(_checkpoint_state(model), path)
+
+
+def save_best_weights(model: RealAiNet, run_path: Path, best_path: Path = CHECKPOINT_PATH) -> None:
+    """Write this run's best weights to run_path and to best.pt."""
+    state = _checkpoint_state(model)
+    _write_checkpoint(state, run_path)
+    _write_checkpoint(state, best_path)
 
 
 def load_checkpoint(path: Path, device: torch.device) -> RealAiNet:

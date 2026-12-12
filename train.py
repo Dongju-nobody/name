@@ -25,7 +25,8 @@ from model import (
     non_blocking_for,
     pick_device,
     pin_memory_for,
-    save_checkpoint,
+    new_run_checkpoint_path,
+    save_best_weights,
 )
 from preprocess import drop_unreadable, list_images, load_input
 
@@ -277,6 +278,7 @@ def run_training(real_dir: Path | str, ai_dir: Path | str) -> None:
     best_loss = float("inf")
     stale_epochs = 0
     best_epoch = 0
+    run_path: Path | None = None
     for epoch in range(1, MAX_EPOCHS + 1):
         train_loss = train_one_epoch(model, train_loader, criterion, optimizer, device)
         val_loss, val_metrics = evaluate(model, val_loader, criterion, device)
@@ -289,7 +291,9 @@ def run_training(real_dir: Path | str, ai_dir: Path | str) -> None:
             best_loss = val_loss
             best_epoch = epoch
             stale_epochs = 0
-            save_checkpoint(model, CHECKPOINT_PATH)
+            if run_path is None:
+                run_path = new_run_checkpoint_path()
+            save_best_weights(model, run_path, CHECKPOINT_PATH)
         else:
             stale_epochs += 1
             if stale_epochs >= EARLY_STOP_PATIENCE:
@@ -305,6 +309,7 @@ def run_training(real_dir: Path | str, ai_dir: Path | str) -> None:
     model = load_checkpoint(CHECKPOINT_PATH, device)
     test_loss, test_metrics = evaluate(model, test_loader, criterion, device)
     print(f"test_loss {test_loss:.4f}  {format_metrics(test_metrics)}", flush=True)
+    print(f"saved {run_path}", flush=True)
     print(f"saved {CHECKPOINT_PATH}", flush=True)
 
 
