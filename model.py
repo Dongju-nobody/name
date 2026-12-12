@@ -49,12 +49,12 @@ class RealAiNet(nn.Module):
 
 
 def pick_device() -> torch.device:
-    """DirectML (AMD) when torch_directml imports, else CUDA, else CPU."""
+    """torch_directml.device() when that import works, else CUDA, else CPU."""
     try:
         import torch_directml
     except ImportError:
         torch_directml = None
-    else:
+    if torch_directml is not None:
         return torch_directml.device()
     if torch.cuda.is_available():
         return torch.device("cuda")
