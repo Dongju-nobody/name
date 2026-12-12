@@ -1,0 +1,231 @@
+"""Small conv/pool network for real vs AI images.
+
+Stride-2 convolutions and max pools shrink the input quickly so a batch of 8
+fits in limited GPU memory. The head pools whatever map that backbone emits
+down to 4x4, then uses the same Linear 1024 to 128. The module returns logits.
+Sigmoid is applied only for metrics and prediction, because the loss is
+BCEWithLogitsLoss.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+CHECKPOINT_PATH = Path(__file__).resolve().parent / "checkpoints" / "best.pt"
+
+# 512 ends at 4x4 and 768 ends at 6x6. The pool below makes both 4x4x64.
+FEATURE_CHANNELS = 64
+FEATURE_SIZE = 4
+# 128 keeps a ~64px patch from being averaged across the whole 768 image.
+# Stride 64 overlaps so a patch on a boundary still sits inside some region.
+REGION_SIZE = 128
+REGION_STRIDE = 64
+# A 768 image is 121 windows. DirectML OOMs if a whole batch of those runs at once.
+REGION_CHUNK = 8
+
+
+class RealAiNet(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.backbone = nn.Sequential(
+            nn.Conv2d(4, 16, kernel_size=3, stride=2, padding=1),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(kernel_size=2),
+            nn.Conv2d(16, 32, kernel_size=3, stride=2, padding=1),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(kernel_size=2),
+            nn.Conv2d(32, FEATURE_CHANNELS, kernel_size=3, stride=2, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(FEATURE_CHANNELS, FEATURE_CHANNELS, kernel_size=3, stride=2, padding=1),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(kernel_size=2),
+        )
+        self.head = nn.Sequential(
+            nn.AdaptiveAvgPool2d((FEATURE_SIZE, FEATURE_SIZE)),
+            nn.Flatten(),
+            nn.Linear(FEATURE_CHANNELS * FEATURE_SIZE * FEATURE_SIZE, 128),
+            nn.Dropout(p=0.3),
+            nn.Linear(128, 1),
+        )
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        # (N,) logits. Do not run sigmoid here.
+        features = self.backbone(inputs)
+        # A 128px region ends at 1x1. DirectML adaptive_avg_pool2d returns NaN
+        # when asked to upsample that map to 4x4, so repeat it to 4x4 first.
+        if features.shape[-2] < FEATURE_SIZE or features.shape[-1] < FEATURE_SIZE:
+            features = _match_adaptive_upsample(features)
+            return self.head[1:](features).squeeze(1)
+        return self.head(features).squeeze(1)
+
+
+def _repeat_cells(features: torch.Tensor, factor_h: int, factor_w: int) -> torch.Tensor:
+    """Repeat each spatial cell. DirectML rejects tensors above 4D."""
+    height, width = int(features.shape[-2]), int(features.shape[-1])
+    if height == 1 and width == 1:
+        return features.repeat(1, 1, factor_h, factor_w)
+    columns = [
+        features[:, :, :, index : index + 1].repeat(1, 1, 1, factor_w) for index in range(width)
+    ]
+    widened = torch.cat(columns, dim=3)
+    rows = [
+        widened[:, :, index : index + 1, :].repeat(1, 1, factor_h, 1) for index in range(height)
+    ]
+    return torch.cat(rows, dim=2)
+
+
+def _match_adaptive_upsample(features: torch.Tensor) -> torch.Tensor:
+    """Return the 4x4 map AdaptiveAvgPool2d would emit when upsampling.
+
+    Integer multiples are a repeat of each cell. Every tensor stays 4D.
+    """
+    if features.ndim != 4:
+        raise RuntimeError(f"Expected NCHW, got {tuple(features.shape)}")
+    height, width = int(features.shape[-2]), int(features.shape[-1])
+    if height < 1 or width < 1:
+        raise RuntimeError(f"Backbone map is empty: {tuple(features.shape)}")
+    if FEATURE_SIZE % height != 0 or FEATURE_SIZE % width != 0:
+        pooled = F.adaptive_avg_pool2d(features.cpu(), (FEATURE_SIZE, FEATURE_SIZE))
+        return pooled.to(device=features.device, dtype=features.dtype)
+    return _repeat_cells(features, FEATURE_SIZE // height, FEATURE_SIZE // width)
+
+
+def assert_finite_region_loss(model: RealAiNet) -> None:
+    """A finite dummy batch must not produce a NaN region-max loss."""
+    training = model.training
+    model.eval()
+    try:
+        device = next(model.parameters()).device
+        count = 2 * 4 * 192 * 192
+        dummy = torch.linspace(0, 1, count, dtype=torch.float32).reshape(2, 4, 192, 192)
+        dummy = dummy.to(device)
+        labels = torch.tensor([0.0, 1.0], device=device)
+        with torch.no_grad():
+            logits = image_logits(model, dummy)
+            loss = F.binary_cross_entropy_with_logits(logits, labels)
+        if not torch.isfinite(logits).all() or not torch.isfinite(loss):
+            raise SystemExit("Region scoring produced a non-finite loss on a finite dummy batch.")
+        print(f"region loss check: {float(loss.detach().cpu()):.4f}", flush=True)
+    finally:
+        model.train(training)
+
+
+def region_origins(length: int, region: int = REGION_SIZE, stride: int = REGION_STRIDE) -> list[int]:
+    """Window starts. The last window is flush with the far edge."""
+    if length <= region:
+        return [0]
+    origins = list(range(0, length - region + 1, stride))
+    last = length - region
+    if origins[-1] != last:
+        origins.append(last)
+    return origins
+
+
+def image_logits(model: RealAiNet, images: torch.Tensor) -> torch.Tensor:
+    """Score overlapping regions and return the maximum AI logit per image.
+
+    `images` is (N, 4, H, W). Regions are forwarded in groups of REGION_CHUNK
+    so a 768 image does not put all 121 windows on device at once. The label
+    stays the image label. Train, val, test, and predict all use this score.
+    """
+    if images.ndim != 4:
+        raise ValueError(f"Expected NCHW, got {tuple(images.shape)}")
+    batch, _, height, width = images.shape
+    windows = [(y, x) for y in region_origins(height) for x in region_origins(width)]
+    scores = []
+    for index in range(batch):
+        image = images[index]
+        best: torch.Tensor | None = None
+        for start in range(0, len(windows), REGION_CHUNK):
+            crops = [
+                image[:, y : y + REGION_SIZE, x : x + REGION_SIZE]
+                for y, x in windows[start : start + REGION_CHUNK]
+            ]
+            logits = model(torch.stack(crops, dim=0))
+            chunk_max = logits.max()
+            best = chunk_max if best is None else torch.maximum(best, chunk_max)
+        if best is None:
+            raise RuntimeError("No regions to score.")
+        scores.append(best)
+    return torch.stack(scores)
+
+
+def pick_device() -> torch.device:
+    """torch_directml.device() when that import works, else CUDA, else CPU."""
+    try:
+        import torch_directml
+    except ImportError:
+        torch_directml = None
+    if torch_directml is not None:
+        return torch_directml.device()
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+
+def pin_memory_for(device: torch.device) -> bool:
+    """Pinned CPU memory is for CUDA copies. DirectML cannot use it."""
+    return device.type == "cuda"
+
+
+def non_blocking_for(device: torch.device) -> bool:
+    """DirectML transfers must be blocking. CPU and CUDA keep non_blocking."""
+    return device.type != "privateuseone"
+
+
+def _checkpoint_state(model: RealAiNet) -> dict[str, torch.Tensor]:
+    return {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
+
+
+def _write_checkpoint(state: dict[str, torch.Tensor], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.parent / f"{path.name}.tmp"
+    torch.save(state, temporary)
+    temporary.replace(path)
+
+
+def new_run_checkpoint_path(folder: Path | None = None, now: datetime | None = None) -> Path:
+    """One new checkpoints/run-YYYYMMDD-HHMMSS.pt per training run.
+
+    If that name already exists, add a numeric suffix instead of overwriting it.
+    """
+    folder = CHECKPOINT_PATH.parent if folder is None else folder
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = (datetime.now() if now is None else now).strftime("%Y%m%d-%H%M%S")
+    path = folder / f"run-{stamp}.pt"
+    extra = 2
+    while path.exists():
+        path = folder / f"run-{stamp}-{extra}.pt"
+        extra += 1
+    return path
+
+
+def save_checkpoint(model: RealAiNet, path: Path = CHECKPOINT_PATH) -> None:
+    _write_checkpoint(_checkpoint_state(model), path)
+
+
+def save_best_weights(model: RealAiNet, run_path: Path, best_path: Path = CHECKPOINT_PATH) -> None:
+    """Write this run's best weights to run_path and to best.pt."""
+    state = _checkpoint_state(model)
+    _write_checkpoint(state, run_path)
+    _write_checkpoint(state, best_path)
+
+
+def load_checkpoint(path: Path, device: torch.device) -> RealAiNet:
+    if not path.is_file():
+        raise SystemExit(f"Checkpoint not found: {path}")
+    # torch-directml rejects map_location=privateuseone:0 inside torch.load.
+    try:
+        state = torch.load(path, map_location="cpu", weights_only=True)
+    except TypeError:
+        state = torch.load(path, map_location="cpu")
+    model = RealAiNet()
+    model.load_state_dict(state)
+    model.to(device)
+    model.eval()
+    return model
