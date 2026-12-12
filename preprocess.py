@@ -21,6 +21,8 @@ IMAGE_SIZE = 512
 JPEG_QUALITY = 90
 GAUSSIAN_SIZE = 5
 GAUSSIAN_SIGMA = 1.0
+FEATHER_MIN = 10
+FEATHER_MAX = 20
 # One folder per resize. A different IMAGE_SIZE never reads the other folder.
 CACHE_ROOT = Path(__file__).resolve().parent / "cache"
 
@@ -104,6 +106,71 @@ def high_frequency_residual(rgb: torch.Tensor) -> torch.Tensor:
     blurred = F.conv2d(padded, GAUSSIAN_KERNEL).squeeze(0)
     residual = gray - blurred
     return torch.cat([rgb, residual], dim=0)
+
+
+def border_feather_alpha(size: int, feather: int) -> torch.Tensor:
+    """1 in the interior, 0 at the outer edge, linear across `feather` pixels."""
+    if feather < 1:
+        raise ValueError(f"feather must be at least 1, got {feather}")
+    if size < 2:
+        raise ValueError(f"image is too small to feather, got {size}")
+    ys = torch.arange(size)
+    xs = torch.arange(size)
+    dist_y = torch.minimum(ys, size - 1 - ys).view(size, 1)
+    dist_x = torch.minimum(xs, size - 1 - xs).view(1, size)
+    dist = torch.minimum(dist_y, dist_x).to(torch.float32)
+    return (dist / float(feather)).clamp(0, 1)
+
+
+def _edge_from_others(others: list[torch.Tensor]) -> torch.Tensor:
+    """Photos that show through the border. Two extras blend by which edge is nearer."""
+    if not others:
+        raise ValueError("A real mix needs another RAISE image.")
+    if len(others) == 1:
+        return others[0]
+    first, second = others[0], others[1]
+    _, height, width = first.shape
+    yy = torch.arange(height, dtype=torch.float32).view(height, 1)
+    xx = torch.arange(width, dtype=torch.float32).view(1, width)
+    dist_tb = torch.minimum(yy, (height - 1) - yy)
+    dist_lr = torch.minimum(xx, (width - 1) - xx)
+    # Left and right lean on the second photo. Top and bottom lean on the first.
+    weight_second = (dist_tb + 1.0) / (dist_tb + dist_lr + 2.0)
+    return first * (1.0 - weight_second) + second * weight_second
+
+
+def blend_real_border(center: torch.Tensor, others: list[torch.Tensor], feather: int) -> torch.Tensor:
+    """Keep the center photo and fade only the border into the other RAISE photos."""
+    edge = _edge_from_others(others)
+    alpha = border_feather_alpha(center.shape[-1], feather)
+    return center * alpha + edge * (1.0 - alpha)
+
+
+def draw_patch(rng, image_size: int, feather: int) -> tuple[int, int, int]:
+    """A patch that covers part of the image, with room for the same feather."""
+    max_side = max(1, image_size // 2)
+    min_side = min(2 * feather + 1, max_side)
+    side = rng.randint(min_side, max_side)
+    top = rng.randint(0, image_size - side)
+    left = rng.randint(0, image_size - side)
+    return top, left, side
+
+
+def cover_with_patch(
+    base: torch.Tensor,
+    source: torch.Tensor,
+    top: int,
+    left: int,
+    side: int,
+    feather: int,
+) -> torch.Tensor:
+    """Cover part of `base` with `source`, feathering only the patch border."""
+    covered = base.clone()
+    patch = source[:, top : top + side, left : left + side]
+    alpha = border_feather_alpha(side, feather)
+    current = covered[:, top : top + side, left : left + side]
+    covered[:, top : top + side, left : left + side] = patch * alpha + current * (1.0 - alpha)
+    return covered
 
 
 def preprocess_pil(image: Image.Image) -> torch.Tensor:
