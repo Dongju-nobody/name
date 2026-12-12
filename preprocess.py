@@ -1,6 +1,6 @@
 """Train and predict share this preprocess.
 
-Decode, short-side center square crop (no stretch), bilinear resize to 512,
+Decode, short-side center square crop (no stretch), bilinear resize to 768,
 JPEG quality 90, decode again, scale pixels by 1/255 into [0, 1], then append
 one fixed high-frequency residual channel.
 """
@@ -17,7 +17,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image, ImageOps
 
-IMAGE_SIZE = 512
+IMAGE_SIZE = 768
 JPEG_QUALITY = 90
 GAUSSIAN_SIZE = 5
 GAUSSIAN_SIGMA = 1.0
