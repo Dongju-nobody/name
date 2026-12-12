@@ -22,6 +22,7 @@ from model import (
     CHECKPOINT_PATH,
     REGION_SIZE,
     RealAiNet,
+    assert_finite_region_loss,
     image_logits,
     load_checkpoint,
     non_blocking_for,
@@ -391,6 +392,7 @@ def run_training(real_dir: Path | str, ai_dir: Path | str) -> None:
     model = RealAiNet().to(device)
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
     print(f"parameters: {parameter_count}", flush=True)
+    assert_finite_region_loss(model)
     # Logits in, no sigmoid inside the loss.
     criterion = nn.BCEWithLogitsLoss()
     optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)

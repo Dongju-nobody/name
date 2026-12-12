@@ -14,6 +14,7 @@ from pathlib import Path
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 CHECKPOINT_PATH = Path(__file__).resolve().parent / "checkpoints" / "best.pt"
 
@@ -52,7 +53,53 @@ class RealAiNet(nn.Module):
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         # (N,) logits. Do not run sigmoid here.
-        return self.head(self.backbone(inputs)).squeeze(1)
+        features = self.backbone(inputs)
+        # A 128px region ends at 1x1. DirectML adaptive_avg_pool2d returns NaN
+        # when asked to upsample that map to 4x4, so repeat it to 4x4 first.
+        if features.shape[-2] < FEATURE_SIZE or features.shape[-1] < FEATURE_SIZE:
+            features = _match_adaptive_upsample(features)
+            return self.head[1:](features).squeeze(1)
+        return self.head(features).squeeze(1)
+
+
+def _match_adaptive_upsample(features: torch.Tensor) -> torch.Tensor:
+    """Return the 4x4 map AdaptiveAvgPool2d would emit when upsampling.
+
+    Integer multiples are a repeat of each cell, which stays on device.
+    """
+    height, width = int(features.shape[-2]), int(features.shape[-1])
+    if height < 1 or width < 1:
+        raise RuntimeError(f"Backbone map is empty: {tuple(features.shape)}")
+    if FEATURE_SIZE % height != 0 or FEATURE_SIZE % width != 0:
+        pooled = F.adaptive_avg_pool2d(features.cpu(), (FEATURE_SIZE, FEATURE_SIZE))
+        return pooled.to(device=features.device, dtype=features.dtype)
+    factor_h = FEATURE_SIZE // height
+    factor_w = FEATURE_SIZE // width
+    batch, channels, _, _ = features.shape
+    widened = features.unsqueeze(-1).repeat(1, 1, 1, 1, factor_w)
+    widened = widened.reshape(batch, channels, height, width * factor_w)
+    taller = widened.unsqueeze(-2).repeat(1, 1, 1, factor_h, 1)
+    return taller.reshape(batch, channels, FEATURE_SIZE, FEATURE_SIZE)
+
+
+def assert_finite_region_loss(model: RealAiNet) -> None:
+    """A finite dummy batch must not produce a NaN region-max loss."""
+    training = model.training
+    model.eval()
+    try:
+        device = next(model.parameters()).device
+        count = 2 * 4 * 192 * 192
+        dummy = torch.linspace(0, 1, count, dtype=torch.float32).reshape(2, 4, 192, 192)
+        dummy = dummy.to(device)
+        labels = torch.tensor([0.0, 1.0], device=device)
+        with torch.no_grad():
+            logits = image_logits(model, dummy)
+            loss = F.binary_cross_entropy_with_logits(logits, labels)
+        if not torch.isfinite(logits).all() or not torch.isfinite(loss):
+            raise SystemExit("Region scoring produced a non-finite loss on a finite dummy batch.")
+        print(f"region loss check: {float(loss.detach().cpu()):.4f}", flush=True)
+    finally:
+        model.train(training)
 
 
 def region_origins(length: int, region: int = REGION_SIZE, stride: int = REGION_STRIDE) -> list[int]:
