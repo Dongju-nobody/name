@@ -126,32 +126,74 @@ def region_origins(length: int, region: int = REGION_SIZE, stride: int = REGION_
     return origins
 
 
+def _crop_windows(image: torch.Tensor, windows: list[tuple[int, int]]) -> torch.Tensor:
+    crops = [
+        image[:, y : y + REGION_SIZE, x : x + REGION_SIZE]
+        for y, x in windows
+    ]
+    return torch.stack(crops, dim=0)
+
+
+def _max_window_logit(model: RealAiNet, image: torch.Tensor, windows: list[tuple[int, int]]) -> torch.Tensor:
+    """Maximum AI logit. Eval uses this single pass and keeps no second forward."""
+    best: torch.Tensor | None = None
+    for start in range(0, len(windows), REGION_CHUNK):
+        logits = model(_crop_windows(image, windows[start : start + REGION_CHUNK]))
+        chunk_max = logits.max()
+        best = chunk_max if best is None else torch.maximum(best, chunk_max)
+    if best is None:
+        raise RuntimeError("No regions to score.")
+    return best
+
+
+def _winning_origin(
+    model: RealAiNet, image: torch.Tensor, windows: list[tuple[int, int]]
+) -> tuple[int, int]:
+    """Window with the highest AI logit. The search builds no autograd graph."""
+    best_value: float | None = None
+    best_origin: tuple[int, int] | None = None
+    with torch.no_grad():
+        for start in range(0, len(windows), REGION_CHUNK):
+            chosen = windows[start : start + REGION_CHUNK]
+            logits = model(_crop_windows(image, chosen)).detach()
+            local = int(torch.argmax(logits).item())
+            value = float(logits[local].item())
+            if best_value is None or value > best_value:
+                best_value = value
+                best_origin = chosen[local]
+            del logits
+    if best_origin is None:
+        raise RuntimeError("No regions to score.")
+    return best_origin
+
+
 def image_logits(model: RealAiNet, images: torch.Tensor) -> torch.Tensor:
     """Score overlapping regions and return the maximum AI logit per image.
 
     `images` is (N, 4, H, W). Regions are forwarded in groups of REGION_CHUNK
     so a 768 image does not put all 121 windows on device at once. The label
     stays the image label. Train, val, test, and predict all use this score.
+
+    Training scores every window without a graph, then forwards only the winning
+    window with gradients. Backward therefore keeps that one window, not the
+    other 120. Eval keeps the single no-grad max and does not run a second pass.
     """
     if images.ndim != 4:
         raise ValueError(f"Expected NCHW, got {tuple(images.shape)}")
     batch, _, height, width = images.shape
     windows = [(y, x) for y in region_origins(height) for x in region_origins(width)]
+    if not windows:
+        raise RuntimeError("No regions to score.")
     scores = []
     for index in range(batch):
         image = images[index]
-        best: torch.Tensor | None = None
-        for start in range(0, len(windows), REGION_CHUNK):
-            crops = [
-                image[:, y : y + REGION_SIZE, x : x + REGION_SIZE]
-                for y, x in windows[start : start + REGION_CHUNK]
-            ]
-            logits = model(torch.stack(crops, dim=0))
-            chunk_max = logits.max()
-            best = chunk_max if best is None else torch.maximum(best, chunk_max)
-        if best is None:
-            raise RuntimeError("No regions to score.")
-        scores.append(best)
+        if model.training:
+            y, x = _winning_origin(model, image, windows)
+            winner = image[:, y : y + REGION_SIZE, x : x + REGION_SIZE].unsqueeze(0)
+            scores.append(model(winner)[0])
+        else:
+            with torch.no_grad():
+                scores.append(_max_window_logit(model, image, windows))
     return torch.stack(scores)
 
 
