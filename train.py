@@ -20,7 +20,9 @@ from torch.utils.data import DataLoader, Dataset
 
 from model import (
     CHECKPOINT_PATH,
+    REGION_SIZE,
     RealAiNet,
+    image_logits,
     load_checkpoint,
     non_blocking_for,
     pick_device,
@@ -298,7 +300,7 @@ def train_one_epoch(
         inputs = inputs.to(device, non_blocking=non_blocking)
         labels = labels.to(device, non_blocking=non_blocking)
         optimizer.zero_grad(set_to_none=True)
-        logits = model(inputs)
+        logits = image_logits(model, inputs)
         loss = criterion(logits, labels)
         loss.backward()
         optimizer.step()
@@ -327,7 +329,7 @@ def evaluate(
     for inputs, labels in loader:
         inputs = inputs.to(device, non_blocking=non_blocking)
         labels = labels.to(device, non_blocking=non_blocking)
-        logits = model(inputs)
+        logits = image_logits(model, inputs)
         loss = criterion(logits, labels)
         batch = int(labels.shape[0])
         total_loss += loss.item() * batch
@@ -377,6 +379,7 @@ def run_training(real_dir: Path | str, ai_dir: Path | str) -> None:
         "train redraws patch position and size each epoch; val/test fixed at seed 42",
         flush=True,
     )
+    print(f"region: {REGION_SIZE}", flush=True)
 
     generator = torch.Generator()
     generator.manual_seed(SEED)

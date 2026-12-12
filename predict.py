@@ -11,7 +11,7 @@ from pathlib import Path
 
 import torch
 
-from model import CHECKPOINT_PATH, load_checkpoint, pick_device
+from model import CHECKPOINT_PATH, image_logits, load_checkpoint, pick_device
 from preprocess import load_input
 
 
@@ -40,7 +40,7 @@ def predict_label(image_path: Path | str) -> str:
     model = load_checkpoint(CHECKPOINT_PATH, device)
     inputs = inputs.unsqueeze(0).to(device)
     with torch.no_grad():
-        logit = model(inputs)
+        logit = image_logits(model, inputs)
         probability_ai = torch.sigmoid(logit).item()
     if probability_ai >= 0.5:
         return "AI 생성"
