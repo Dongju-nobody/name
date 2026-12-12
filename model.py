@@ -1,8 +1,10 @@
-"""Small conv/pool network for real vs Midjourney.
+"""Small conv/pool network for real vs AI images.
 
-Input is 4x512x512. Stride-2 convolutions and max pools shrink 512 quickly
-so a batch of 8 fits in 8GB of VRAM. The module returns logits. Sigmoid is
-applied only for metrics and prediction, because the loss is BCEWithLogitsLoss.
+Stride-2 convolutions and max pools shrink the input quickly so a batch of 8
+fits in limited GPU memory. The head pools whatever map that backbone emits
+down to 4x4, then uses the same Linear 1024 to 128. The module returns logits.
+Sigmoid is applied only for metrics and prediction, because the loss is
+BCEWithLogitsLoss.
 """
 
 from __future__ import annotations
@@ -14,8 +16,7 @@ import torch.nn as nn
 
 CHECKPOINT_PATH = Path(__file__).resolve().parent / "checkpoints" / "best.pt"
 
-# After conv stride 2, pool, conv stride 2, pool, two stride-2 convs, pool:
-# 512 -> 256 -> 128 -> 64 -> 32 -> 16 -> 8 -> 4.
+# 512 ends at 4x4 and 768 ends at 6x6. The pool below makes both 4x4x64.
 FEATURE_CHANNELS = 64
 FEATURE_SIZE = 4
 
@@ -37,6 +38,7 @@ class RealAiNet(nn.Module):
             nn.MaxPool2d(kernel_size=2),
         )
         self.head = nn.Sequential(
+            nn.AdaptiveAvgPool2d((FEATURE_SIZE, FEATURE_SIZE)),
             nn.Flatten(),
             nn.Linear(FEATURE_CHANNELS * FEATURE_SIZE * FEATURE_SIZE, 128),
             nn.Dropout(p=0.3),
