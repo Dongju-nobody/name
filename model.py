@@ -25,6 +25,8 @@ FEATURE_SIZE = 4
 # Stride 64 overlaps so a patch on a boundary still sits inside some region.
 REGION_SIZE = 128
 REGION_STRIDE = 64
+# A 768 image is 121 windows. DirectML OOMs if a whole batch of those runs at once.
+REGION_CHUNK = 8
 
 
 class RealAiNet(nn.Module):
@@ -127,19 +129,30 @@ def region_origins(length: int, region: int = REGION_SIZE, stride: int = REGION_
 def image_logits(model: RealAiNet, images: torch.Tensor) -> torch.Tensor:
     """Score overlapping regions and return the maximum AI logit per image.
 
-    `images` is (N, 4, H, W). The label stays the image label. Train, val, test,
-    and predict all use this score.
+    `images` is (N, 4, H, W). Regions are forwarded in groups of REGION_CHUNK
+    so a 768 image does not put all 121 windows on device at once. The label
+    stays the image label. Train, val, test, and predict all use this score.
     """
     if images.ndim != 4:
         raise ValueError(f"Expected NCHW, got {tuple(images.shape)}")
-    _, _, height, width = images.shape
-    ys = region_origins(height)
-    xs = region_origins(width)
-    crops = [images[:, :, y : y + REGION_SIZE, x : x + REGION_SIZE] for y in ys for x in xs]
-    regions = torch.stack(crops, dim=1)
-    batch, count, channels, region, _ = regions.shape
-    logits = model(regions.reshape(batch * count, channels, region, region))
-    return logits.view(batch, count).max(dim=1).values
+    batch, _, height, width = images.shape
+    windows = [(y, x) for y in region_origins(height) for x in region_origins(width)]
+    scores = []
+    for index in range(batch):
+        image = images[index]
+        best: torch.Tensor | None = None
+        for start in range(0, len(windows), REGION_CHUNK):
+            crops = [
+                image[:, y : y + REGION_SIZE, x : x + REGION_SIZE]
+                for y, x in windows[start : start + REGION_CHUNK]
+            ]
+            logits = model(torch.stack(crops, dim=0))
+            chunk_max = logits.max()
+            best = chunk_max if best is None else torch.maximum(best, chunk_max)
+        if best is None:
+            raise RuntimeError("No regions to score.")
+        scores.append(best)
+    return torch.stack(scores)
 
 
 def pick_device() -> torch.device:
