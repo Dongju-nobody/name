@@ -115,11 +115,13 @@ def save_best_weights(model: RealAiNet, run_path: Path, best_path: Path = CHECKP
 def load_checkpoint(path: Path, device: torch.device) -> RealAiNet:
     if not path.is_file():
         raise SystemExit(f"Checkpoint not found: {path}")
-    model = RealAiNet().to(device)
+    # torch-directml rejects map_location=privateuseone:0 inside torch.load.
     try:
-        state = torch.load(path, map_location=device, weights_only=True)
+        state = torch.load(path, map_location="cpu", weights_only=True)
     except TypeError:
-        state = torch.load(path, map_location=device)
+        state = torch.load(path, map_location="cpu")
+    model = RealAiNet()
     model.load_state_dict(state)
+    model.to(device)
     model.eval()
     return model
