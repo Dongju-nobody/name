@@ -62,24 +62,35 @@ class RealAiNet(nn.Module):
         return self.head(features).squeeze(1)
 
 
+def _repeat_cells(features: torch.Tensor, factor_h: int, factor_w: int) -> torch.Tensor:
+    """Repeat each spatial cell. DirectML rejects tensors above 4D."""
+    height, width = int(features.shape[-2]), int(features.shape[-1])
+    if height == 1 and width == 1:
+        return features.repeat(1, 1, factor_h, factor_w)
+    columns = [
+        features[:, :, :, index : index + 1].repeat(1, 1, 1, factor_w) for index in range(width)
+    ]
+    widened = torch.cat(columns, dim=3)
+    rows = [
+        widened[:, :, index : index + 1, :].repeat(1, 1, factor_h, 1) for index in range(height)
+    ]
+    return torch.cat(rows, dim=2)
+
+
 def _match_adaptive_upsample(features: torch.Tensor) -> torch.Tensor:
     """Return the 4x4 map AdaptiveAvgPool2d would emit when upsampling.
 
-    Integer multiples are a repeat of each cell, which stays on device.
+    Integer multiples are a repeat of each cell. Every tensor stays 4D.
     """
+    if features.ndim != 4:
+        raise RuntimeError(f"Expected NCHW, got {tuple(features.shape)}")
     height, width = int(features.shape[-2]), int(features.shape[-1])
     if height < 1 or width < 1:
         raise RuntimeError(f"Backbone map is empty: {tuple(features.shape)}")
     if FEATURE_SIZE % height != 0 or FEATURE_SIZE % width != 0:
         pooled = F.adaptive_avg_pool2d(features.cpu(), (FEATURE_SIZE, FEATURE_SIZE))
         return pooled.to(device=features.device, dtype=features.dtype)
-    factor_h = FEATURE_SIZE // height
-    factor_w = FEATURE_SIZE // width
-    batch, channels, _, _ = features.shape
-    widened = features.unsqueeze(-1).repeat(1, 1, 1, 1, factor_w)
-    widened = widened.reshape(batch, channels, height, width * factor_w)
-    taller = widened.unsqueeze(-2).repeat(1, 1, 1, factor_h, 1)
-    return taller.reshape(batch, channels, FEATURE_SIZE, FEATURE_SIZE)
+    return _repeat_cells(features, FEATURE_SIZE // height, FEATURE_SIZE // width)
 
 
 def assert_finite_region_loss(model: RealAiNet) -> None:
