@@ -61,18 +61,24 @@ def set_seed(seed: int = SEED) -> None:
     torch.backends.cudnn.benchmark = False
 
 
-def _split_one_class(paths: list[Path], rng: random.Random) -> tuple[list[Path], list[Path], list[Path]]:
+def quarter_count(count: int) -> int:
+    """Nearest integer of count/4. A half rounds up."""
+    return (count + 2) // 4
+
+
+def _split_one_class(
+    paths: list[Path], rng: random.Random, minimum: int, kind: str
+) -> tuple[list[Path], list[Path], list[Path]]:
     ordered = list(paths)
     rng.shuffle(ordered)
     total = len(ordered)
     n_train = (total * 80) // 100
     n_val = (total * 10) // 100
     n_test = total - n_train - n_val
-    # Two RAISE photos have to share a split so a mix never crosses train/val/test.
-    if min(n_train, n_val, n_test) < 2:
+    if min(n_train, n_val, n_test) < minimum:
         raise SystemExit(
-            f"After balancing, each class has {total} images. "
-            "Need at least 20 per class so train, val, and test each have two or more photos."
+            f"After the 80/10/10 split, a {kind} split has {min(n_train, n_val, n_test)} images. "
+            f"Need at least {minimum} {kind} images in each of train, val, and test."
         )
     return (
         ordered[:n_train],
@@ -81,10 +87,36 @@ def _split_one_class(paths: list[Path], rng: random.Random) -> tuple[list[Path],
     )
 
 
+def allocate_roles(real_paths: list[Path]) -> dict[str, list[Path] | int]:
+    """Reserve one quarter of this split's RAISE photos. The rest are untouched false samples.
+
+    True samples match the false count: half are blends of two reserved photos, half are
+    one reserved photo plus a Synthbuster patch.
+    """
+    reserved_count = quarter_count(len(real_paths))
+    reserved_paths = list(real_paths[:reserved_count])
+    false_paths = list(real_paths[reserved_count:])
+    if len(reserved_paths) < 2 or not false_paths:
+        raise SystemExit(
+            f"This split has {len(real_paths)} RAISE images. "
+            "Need enough to reserve two mix ingredients and keep an untouched false photo."
+        )
+    false_keys = {str(path) for path in false_paths}
+    if any(str(path) in false_keys for path in reserved_paths):
+        raise SystemExit("A false photo was also reserved as a mix ingredient.")
+    true_count = len(false_paths)
+    return {
+        "false": false_paths,
+        "reserved": reserved_paths,
+        "n_blend": true_count // 2,
+        "n_patch": true_count - true_count // 2,
+    }
+
+
 def build_splits(
     real_paths: list[Path], ai_paths: list[Path], seed: int = SEED
-) -> dict[str, list[Path] | dict[str, list[Path]]]:
-    """Drop unreadable files, subsample the larger class, then split source files 80/10/10.
+) -> dict[str, list[Path] | dict[str, list[Path] | int]]:
+    """Drop unreadable files, split source files 80/10/10, then allocate labels inside each split.
 
     Each source photo is placed in one split before any mix is built.
     Each skipped path is printed once here, before any epoch starts.
@@ -92,28 +124,29 @@ def build_splits(
     rng = random.Random(seed)
     real_paths = drop_unreadable(sorted(real_paths, key=lambda path: str(path).lower()))
     ai_paths = drop_unreadable(sorted(ai_paths, key=lambda path: str(path).lower()))
+    if not real_paths or not ai_paths:
+        raise SystemExit("Both folders need at least one readable image.")
     rng.shuffle(real_paths)
     rng.shuffle(ai_paths)
-    count = min(len(real_paths), len(ai_paths))
-    if count == 0:
-        raise SystemExit("Both folders need at least one image.")
-    real_kept = real_paths[:count]
-    ai_kept = ai_paths[:count]
-    real_train, real_val, real_test = _split_one_class(real_kept, rng)
-    ai_train, ai_val, ai_test = _split_one_class(ai_kept, rng)
-    grouped = {
-        "train": {"real": real_train, "ai": ai_train},
-        "val": {"real": real_val, "ai": ai_val},
-        "test": {"real": real_test, "ai": ai_test},
+    # Six RAISE photos can reserve two ingredients and still leave a false sample.
+    real_train, real_val, real_test = _split_one_class(real_paths, rng, minimum=6, kind="RAISE")
+    ai_train, ai_val, ai_test = _split_one_class(ai_paths, rng, minimum=1, kind="AI")
+    raw = {
+        "train": (real_train, ai_train),
+        "val": (real_val, ai_val),
+        "test": (real_test, ai_test),
     }
+    grouped: dict[str, dict[str, list[Path] | int]] = {}
     seen: dict[str, str] = {}
-    for split_name, classes in grouped.items():
-        for paths in classes.values():
-            for path in paths:
-                key = str(path)
-                if key in seen:
-                    raise SystemExit(f"{path} is in both {seen[key]} and {split_name}.")
-                seen[key] = split_name
+    for split_name, (split_real, split_ai) in raw.items():
+        roles = allocate_roles(split_real)
+        roles["ai"] = list(split_ai)
+        grouped[split_name] = roles
+        for path in [*roles["false"], *roles["reserved"], *roles["ai"]]:
+            key = str(path)
+            if key in seen:
+                raise SystemExit(f"{path} is in both {seen[key]} and {split_name}.")
+            seen[key] = split_name
     return {
         "train": grouped["train"],
         "val": grouped["val"],
@@ -130,41 +163,35 @@ def mix_rng(split: str, index: int, epoch: int) -> random.Random:
     return random.Random(f"{SEED}:{split}:{index}")
 
 
-def partner_indexes(count: int, center: int) -> list[int]:
-    """One or two other photos in the same split. Never the center photo."""
-    extra = 2 if count >= 3 and center % 2 == 1 else 1
-    extra = min(extra, count - 1)
-    indexes: list[int] = []
-    step = 1
-    while len(indexes) < extra:
-        candidate = (center + step) % count
-        if candidate != center:
-            indexes.append(candidate)
-        step += 1
-        if step > count:
-            break
-    return indexes
-
-
 def _rgb_from_cache(path: Path) -> torch.Tensor:
     """RGB of a cached model input. Does not reopen the file when the cache exists."""
     return load_input(path)[:3].contiguous()
 
 
 class MixedSamples(Dataset):
-    """On-the-fly mixes. Nothing is written to an image folder."""
+    """False samples are untouched reals. True mixes are built on load and not saved."""
 
-    def __init__(self, real_paths: list[Path], ai_paths: list[Path], split: str) -> None:
-        if len(real_paths) < 2:
-            raise SystemExit(f"{split} needs at least two RAISE images to blend.")
-        if len(ai_paths) < 1:
-            raise SystemExit(f"{split} needs at least one AI image.")
-        self.real_paths = list(real_paths)
+    def __init__(
+        self,
+        false_paths: list[Path],
+        reserved_paths: list[Path],
+        ai_paths: list[Path],
+        n_blend: int,
+        n_patch: int,
+        split: str,
+    ) -> None:
+        if len(reserved_paths) < 2:
+            raise SystemExit(f"{split} needs at least two reserved RAISE images.")
+        if n_patch > 0 and not ai_paths:
+            raise SystemExit(f"{split} needs an AI image for the Synthbuster patch.")
+        self.false_paths = list(false_paths)
+        self.reserved_paths = list(reserved_paths)
         self.ai_paths = list(ai_paths)
         self.split = split
         self.epoch = 0
-        self.samples = [("real", index) for index in range(len(self.real_paths))]
-        self.samples += [("ai", index) for index in range(len(self.ai_paths))]
+        self.samples = [("false", index) for index in range(len(self.false_paths))]
+        self.samples += [("blend", index) for index in range(n_blend)]
+        self.samples += [("patch", index) for index in range(n_patch)]
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = epoch
@@ -174,33 +201,41 @@ class MixedSamples(Dataset):
 
     def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
         kind, source_index = self.samples[index]
+        if kind == "false":
+            # Untouched cached tensor. This photo is not an ingredient in a true mix.
+            return load_input(self.false_paths[source_index]), torch.tensor(REAL_LABEL)
         rng = mix_rng(self.split, index, self.epoch)
         feather = rng.randint(FEATHER_MIN, FEATHER_MAX)
-        real_index = source_index if kind == "real" else source_index % len(self.real_paths)
-        partners = partner_indexes(len(self.real_paths), real_index)
-        center = _rgb_from_cache(self.real_paths[real_index])
-        others = [_rgb_from_cache(self.real_paths[partner]) for partner in partners]
-        mixed = blend_real_border(center, others, feather)
-        if kind == "ai":
-            source = _rgb_from_cache(self.ai_paths[source_index])
-            top, left, side = draw_patch(rng, mixed.shape[-1], feather)
-            mixed = cover_with_patch(mixed, source, top, left, side, feather)
-            label = AI_LABEL
+        if kind == "blend":
+            center_index = source_index % len(self.reserved_paths)
+            other_index = (center_index + 1) % len(self.reserved_paths)
+            center = _rgb_from_cache(self.reserved_paths[center_index])
+            other = _rgb_from_cache(self.reserved_paths[other_index])
+            mixed = blend_real_border(center, [other], feather)
         else:
-            label = REAL_LABEL
-        return high_frequency_residual(mixed), torch.tensor(label, dtype=torch.float32)
+            base = _rgb_from_cache(self.reserved_paths[source_index % len(self.reserved_paths)])
+            source = _rgb_from_cache(self.ai_paths[source_index % len(self.ai_paths)])
+            top, left, side = draw_patch(rng, base.shape[-1], feather)
+            mixed = cover_with_patch(base, source, top, left, side, feather)
+        return high_frequency_residual(mixed), torch.tensor(AI_LABEL)
 
 
 def make_loader(
-    real_paths: list[Path],
-    ai_paths: list[Path],
+    group: dict[str, list[Path] | int],
     split: str,
     shuffle: bool,
     generator: torch.Generator | None,
     pin_memory: bool,
 ) -> DataLoader:
     return DataLoader(
-        MixedSamples(real_paths, ai_paths, split),
+        MixedSamples(
+            group["false"],
+            group["reserved"],
+            group["ai"],
+            int(group["n_blend"]),
+            int(group["n_patch"]),
+            split,
+        ),
         batch_size=BATCH_SIZE,
         shuffle=shuffle,
         num_workers=0,
@@ -323,23 +358,22 @@ def run_training(real_dir: Path | str, ai_dir: Path | str) -> None:
             if len(path.relative_to(ai_dir_path).parts) > 1
         }
     )
-    per_class = min(n_real, n_ai)
-
     device = pick_device()
     print(f"device: {device}", flush=True)
     print(f"real images: {n_real}", flush=True)
     print(f"ai images: {n_ai}", flush=True)
     if ai_subfolders:
         print(f"ai subfolders, one class: {', '.join(ai_subfolders)}", flush=True)
-    if n_real != n_ai:
-        larger = "real" if n_real > n_ai else "ai"
-        print(f"subsampled {larger} from {max(n_real, n_ai)} down to {per_class}", flush=True)
-    print(f"balanced per class: {per_class}", flush=True)
     for name in ("train", "val", "test"):
         group = splits[name]
-        print(f"{name}: {len(group['real'])} real, {len(group['ai'])} ai", flush=True)
+        print(
+            f"{name}: false {len(group['false'])}, true blend {group['n_blend']}, "
+            f"true patch {group['n_patch']}, reserved {len(group['reserved'])}",
+            flush=True,
+        )
     print(
-        f"mix: RAISE border feather {FEATHER_MIN}-{FEATHER_MAX} px; "
+        f"mix: 1/4 of each split's RAISE photos are ingredients; false samples are untouched; "
+        f"true count matches false, half blends and half patches; feather {FEATHER_MIN}-{FEATHER_MAX} px; "
         "train redraws patch position and size each epoch; val/test fixed at seed 42",
         flush=True,
     )
@@ -347,30 +381,9 @@ def run_training(real_dir: Path | str, ai_dir: Path | str) -> None:
     generator = torch.Generator()
     generator.manual_seed(SEED)
     pin_memory = pin_memory_for(device)
-    train_loader = make_loader(
-        splits["train"]["real"],
-        splits["train"]["ai"],
-        "train",
-        shuffle=True,
-        generator=generator,
-        pin_memory=pin_memory,
-    )
-    val_loader = make_loader(
-        splits["val"]["real"],
-        splits["val"]["ai"],
-        "val",
-        shuffle=False,
-        generator=None,
-        pin_memory=pin_memory,
-    )
-    test_loader = make_loader(
-        splits["test"]["real"],
-        splits["test"]["ai"],
-        "test",
-        shuffle=False,
-        generator=None,
-        pin_memory=pin_memory,
-    )
+    train_loader = make_loader(splits["train"], "train", shuffle=True, generator=generator, pin_memory=pin_memory)
+    val_loader = make_loader(splits["val"], "val", shuffle=False, generator=None, pin_memory=pin_memory)
+    test_loader = make_loader(splits["test"], "test", shuffle=False, generator=None, pin_memory=pin_memory)
 
     model = RealAiNet().to(device)
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
