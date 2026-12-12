@@ -26,7 +26,7 @@ FEATURE_SIZE = 4
 REGION_SIZE = 128
 REGION_STRIDE = 64
 # A 768 image is 121 windows. DirectML OOMs if a whole batch of those runs at once.
-REGION_CHUNK = 8
+REGION_CHUNK = 1
 
 
 class RealAiNet(nn.Module):
