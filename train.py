@@ -21,6 +21,7 @@ from torch.utils.data import DataLoader, Dataset
 from model import (
     CHECKPOINT_PATH,
     REGION_SIZE,
+    REGION_STRIDE,
     RealAiNet,
     assert_finite_region_loss,
     backward_winning_windows,
@@ -380,7 +381,7 @@ def run_training(real_dir: Path | str, ai_dir: Path | str) -> None:
         "train redraws patch position and size each epoch; val/test fixed at seed 42",
         flush=True,
     )
-    print(f"region: {REGION_SIZE}", flush=True)
+    print(f"region: {REGION_SIZE} stride {REGION_STRIDE}", flush=True)
 
     generator = torch.Generator()
     generator.manual_seed(SEED)

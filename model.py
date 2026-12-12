@@ -9,6 +9,7 @@ BCEWithLogitsLoss.
 
 from __future__ import annotations
 
+import math
 from datetime import datetime
 from pathlib import Path
 
@@ -22,10 +23,9 @@ CHECKPOINT_PATH = Path(__file__).resolve().parent / "checkpoints" / "best.pt"
 FEATURE_CHANNELS = 64
 FEATURE_SIZE = 4
 # 128 keeps a ~64px patch from being averaged across the whole 768 image.
-# Stride 64 overlaps so a patch on a boundary still sits inside some region.
+# Stride 128 steps to the next window. A 768 image is 6 by 6 of these.
 REGION_SIZE = 128
-REGION_STRIDE = 64
-# A 768 image is 121 windows. DirectML OOMs if a whole batch of those runs at once.
+REGION_STRIDE = 128
 # Each window is forwarded alone and released before the next. Do not stack them.
 REGION_CHUNK = 1
 
@@ -191,15 +191,22 @@ def _scalar_on_device(value: float, device: torch.device) -> torch.Tensor:
     return torch.tensor(value, dtype=torch.float32).to(device=device)
 
 
+def _log_window_count(window_count: int) -> float:
+    """Natural log of the window count. The image score subtracts this from the max logit."""
+    if window_count < 1:
+        raise RuntimeError("No regions to score.")
+    return math.log(window_count)
+
+
 def image_logits(model: RealAiNet, images: torch.Tensor) -> torch.Tensor:
-    """Score overlapping regions and return the maximum AI logit per image.
+    """Return max AI logit minus log(window count) for each image.
 
     `images` is (N, 4, H, W). Windows are forwarded one at a time and not
-    stacked, so a 768 image does not keep 121 activations. The label stays
-    the image label. Train, val, test, and predict all use this score.
+    stacked. The label stays the image label. Train, val, test, and predict
+    all use this corrected score.
 
-    Eval returns the scalar maximum and does not run a second pass. On DirectML
-    the no-grad scan runs on CPU and only that scalar moves back. The training
+    Eval returns that scalar and does not run a second pass. On DirectML the
+    no-grad scan runs on CPU and only that scalar moves back. The training
     step does not backward this whole batch; see backward_winning_windows.
     """
     if images.ndim != 4:
@@ -208,6 +215,7 @@ def image_logits(model: RealAiNet, images: torch.Tensor) -> torch.Tensor:
     windows = [(y, x) for y in region_origins(height) for x in region_origins(width)]
     if not windows:
         raise RuntimeError("No regions to score.")
+    bias = _log_window_count(len(windows))
     on_cpu = _score_windows_on_cpu(_parameter_device(model))
     scorer = _cpu_scoring_model(model) if on_cpu else model
     scores = []
@@ -216,9 +224,9 @@ def image_logits(model: RealAiNet, images: torch.Tensor) -> torch.Tensor:
             image = images[index]
             (y, x), value = _best_window(image, windows, scorer, on_cpu)
             if model.training:
-                scores.append(model(_one_window(image, y, x))[0])
+                scores.append(model(_one_window(image, y, x))[0] - bias)
             else:
-                scores.append(_scalar_on_device(value, image.device))
+                scores.append(_scalar_on_device(value - bias, image.device))
         return torch.stack(scores)
     finally:
         if on_cpu:
@@ -256,8 +264,8 @@ def backward_winning_windows(
 ) -> float:
     """Backward one winning 128px window at a time and return the mean loss.
 
-    The image score is still that window's AI logit. Loss is the mean of the
-    per-image BCEWithLogitsLoss values, and gradients are divided by the batch
+    The image score is that window's AI logit minus log(window count). Loss is
+    the mean of the per-image BCEWithLogitsLoss values, and gradients are divided by the batch
     so one optimizer step matches a single batched backward. On DirectML the
     forward runs on privateuseone without a graph; the backward replay runs on
     CPU. Other devices forward and backward on the model device, still one
@@ -274,6 +282,7 @@ def backward_winning_windows(
     windows = [(y, x) for y in region_origins(height) for x in region_origins(width)]
     if not windows:
         raise RuntimeError("No regions to score.")
+    bias = _log_window_count(len(windows))
     device = _parameter_device(model)
     scan_on_cpu = _score_windows_on_cpu(device)
     replay_on_cpu = _backward_on_cpu(device)
@@ -295,14 +304,14 @@ def backward_winning_windows(
                 torch.set_rng_state(state)
                 hosted = crop.detach().cpu()
                 del crop
-                logit = cpu_model(hosted)
+                logit = cpu_model(hosted) - bias
                 loss_i = _per_image_loss(criterion, logit, labels[index])
                 (loss_i / batch).backward()
                 _add_grads(model, cpu_model)
                 total += float(loss_i.detach().item())
                 del hosted, logit, loss_i
             else:
-                logit = model(crop)
+                logit = model(crop) - bias
                 loss_i = _per_image_loss(criterion, logit, labels[index])
                 (loss_i / batch).backward()
                 total += float(loss_i.detach().item())
