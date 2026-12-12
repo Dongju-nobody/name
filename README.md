@@ -6,10 +6,11 @@ RAISE TIFF(실사)와 Synthbuster `fake` 폴더(AI)를 구분하는 작은 CNN�
 
 ## 설치
 
-Windows, Python 3.14. CUDA를 쓸 수 있으면 GPU로, 없으면 CPU로 학습하고 예측합니다.
+AMD GPU(RX 9070 XT 등)는 Python 3.12에서 DirectML을 씁니다. `torch_directml`이 설치되면 학습과 예측은 그 장치를 쓰고, 없으면 CUDA, 그것도 없으면 CPU를 씁니다. DirectML이면 노트북에 `privateuseone:0`이 출력됩니다.
 
 ```bat
-python -m pip install -r requirements.txt
+py -3.12 -m pip install -r requirements.txt
+py -3.12 -m pip install torch-directml
 ```
 
 ## 학습
@@ -27,8 +28,9 @@ python train.py --real "RAISE TIFF를 받은 폴더" --ai "C:\Users\dongj\synthb
 같은 학습을 노트북에서 하려면 이 폴더에서 `train.ipynb`를 엽니다.
 
 ```bat
-python -m pip install -r requirements.txt
-python -m pip install jupyter
+py -3.12 -m pip install -r requirements.txt
+py -3.12 -m pip install torch-directml
+py -3.12 -m pip install jupyter
 jupyter notebook train.ipynb
 ```
 

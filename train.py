@@ -18,7 +18,15 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
-from model import CHECKPOINT_PATH, RealAiNet, load_checkpoint, pick_device, save_checkpoint
+from model import (
+    CHECKPOINT_PATH,
+    RealAiNet,
+    load_checkpoint,
+    non_blocking_for,
+    pick_device,
+    pin_memory_for,
+    save_checkpoint,
+)
 from preprocess import drop_unreadable, list_images, load_input
 
 SEED = 42
@@ -101,14 +109,19 @@ class ImageSamples(Dataset):
         return load_input(path), torch.tensor(label, dtype=torch.float32)
 
 
-def make_loader(samples: list[tuple[Path, float]], shuffle: bool, generator: torch.Generator | None) -> DataLoader:
+def make_loader(
+    samples: list[tuple[Path, float]],
+    shuffle: bool,
+    generator: torch.Generator | None,
+    pin_memory: bool,
+) -> DataLoader:
     return DataLoader(
         ImageSamples(samples),
         batch_size=BATCH_SIZE,
         shuffle=shuffle,
         num_workers=0,
         generator=generator if shuffle else None,
-        pin_memory=torch.cuda.is_available(),
+        pin_memory=pin_memory,
     )
 
 
@@ -159,9 +172,10 @@ def train_one_epoch(
     model.train()
     total_loss = 0.0
     total_count = 0
+    non_blocking = non_blocking_for(device)
     for inputs, labels in loader:
-        inputs = inputs.to(device, non_blocking=True)
-        labels = labels.to(device, non_blocking=True)
+        inputs = inputs.to(device, non_blocking=non_blocking)
+        labels = labels.to(device, non_blocking=non_blocking)
         optimizer.zero_grad(set_to_none=True)
         logits = model(inputs)
         loss = criterion(logits, labels)
@@ -188,9 +202,10 @@ def evaluate(
         "ai_as_real": 0,
         "real_as_ai": 0,
     }
+    non_blocking = non_blocking_for(device)
     for inputs, labels in loader:
-        inputs = inputs.to(device, non_blocking=True)
-        labels = labels.to(device, non_blocking=True)
+        inputs = inputs.to(device, non_blocking=non_blocking)
+        labels = labels.to(device, non_blocking=non_blocking)
         logits = model(inputs)
         loss = criterion(logits, labels)
         batch = int(labels.shape[0])
@@ -247,9 +262,10 @@ def run_training(real_dir: Path | str, ai_dir: Path | str) -> None:
 
     generator = torch.Generator()
     generator.manual_seed(SEED)
-    train_loader = make_loader(splits["train"], shuffle=True, generator=generator)
-    val_loader = make_loader(splits["val"], shuffle=False, generator=None)
-    test_loader = make_loader(splits["test"], shuffle=False, generator=None)
+    pin_memory = pin_memory_for(device)
+    train_loader = make_loader(splits["train"], shuffle=True, generator=generator, pin_memory=pin_memory)
+    val_loader = make_loader(splits["val"], shuffle=False, generator=None, pin_memory=pin_memory)
+    test_loader = make_loader(splits["test"], shuffle=False, generator=None, pin_memory=pin_memory)
 
     model = RealAiNet().to(device)
     parameter_count = sum(parameter.numel() for parameter in model.parameters())

@@ -49,9 +49,26 @@ class RealAiNet(nn.Module):
 
 
 def pick_device() -> torch.device:
+    """DirectML (AMD) when torch_directml imports, else CUDA, else CPU."""
+    try:
+        import torch_directml
+    except ImportError:
+        torch_directml = None
+    else:
+        return torch_directml.device()
     if torch.cuda.is_available():
         return torch.device("cuda")
     return torch.device("cpu")
+
+
+def pin_memory_for(device: torch.device) -> bool:
+    """Pinned CPU memory is for CUDA copies. DirectML cannot use it."""
+    return device.type == "cuda"
+
+
+def non_blocking_for(device: torch.device) -> bool:
+    """DirectML transfers must be blocking. CPU and CUDA keep non_blocking."""
+    return device.type != "privateuseone"
 
 
 def save_checkpoint(model: RealAiNet, path: Path = CHECKPOINT_PATH) -> None:
