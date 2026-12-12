@@ -34,6 +34,7 @@ SEED = 42
 MAX_EPOCHS = 15
 BATCH_SIZE = 8
 LEARNING_RATE = 1e-3
+WEIGHT_DECAY = 1e-4
 EARLY_STOP_PATIENCE = 3
 # Label 1 is AI. Sigmoid(logit) is P(AI). A probability of 0.5 or higher is "AI 생성".
 AI_LABEL = 1.0
@@ -273,7 +274,7 @@ def run_training(real_dir: Path | str, ai_dir: Path | str) -> None:
     print(f"parameters: {parameter_count}", flush=True)
     # Logits in, no sigmoid inside the loss.
     criterion = nn.BCEWithLogitsLoss()
-    optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE)
+    optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
 
     best_loss = float("inf")
     stale_epochs = 0

@@ -7,6 +7,7 @@ one fixed high-frequency residual channel.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import warnings
 from pathlib import Path
@@ -20,6 +21,8 @@ IMAGE_SIZE = 512
 JPEG_QUALITY = 90
 GAUSSIAN_SIZE = 5
 GAUSSIAN_SIGMA = 1.0
+# One folder per resize. A different IMAGE_SIZE never reads the other folder.
+CACHE_ROOT = Path(__file__).resolve().parent / "cache"
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".bmp"}
 
@@ -116,7 +119,40 @@ def preprocess_pil(image: Image.Image) -> torch.Tensor:
     return tensor
 
 
-def load_input(path: Path) -> torch.Tensor:
+def cache_file_for(path: Path, image_size: int = IMAGE_SIZE) -> Path:
+    """cache/<image_size>/<hash>.pt, one file per source image at this size."""
+    resolved = str(path.expanduser().resolve())
+    digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()
+    return CACHE_ROOT / str(image_size) / f"{digest}.pt"
+
+
+def _read_cached_input(path: Path) -> torch.Tensor | None:
+    file = cache_file_for(path)
+    if not file.is_file():
+        return None
+    try:
+        try:
+            loaded = torch.load(file, map_location="cpu", weights_only=True)
+        except TypeError:
+            loaded = torch.load(file, map_location="cpu")
+    except Exception:
+        return None
+    if not isinstance(loaded, torch.Tensor):
+        return None
+    if loaded.dtype != torch.float32 or tuple(loaded.shape) != (4, IMAGE_SIZE, IMAGE_SIZE):
+        return None
+    return loaded.contiguous()
+
+
+def _write_cached_input(path: Path, tensor: torch.Tensor) -> None:
+    file = cache_file_for(path)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    temporary = file.parent / f"{file.name}.tmp"
+    torch.save(tensor.detach().cpu().contiguous(), temporary)
+    temporary.replace(file)
+
+
+def _decode_input(path: Path) -> torch.Tensor:
     """Decode one image. Raises if the file is truncated or otherwise unreadable."""
     with warnings.catch_warnings():
         # A truncated TIFF can warn and then raise. The caller prints the path once.
@@ -126,6 +162,23 @@ def load_input(path: Path) -> torch.Tensor:
             if oriented is None:
                 raise OSError(f"Could not decode {path}")
             return preprocess_pil(oriented)
+
+
+def load_input(path: Path) -> torch.Tensor:
+    """Return the 4-channel tensor the model sees.
+
+    The first read decodes the image and saves that tensor under cache/<IMAGE_SIZE>/.
+    Later reads load the file and do not open the image again.
+    """
+    cached = _read_cached_input(path)
+    if cached is not None:
+        return cached
+    tensor = _decode_input(path)
+    try:
+        _write_cached_input(path, tensor)
+    except OSError:
+        return tensor
+    return tensor
 
 
 def drop_unreadable(paths: list[Path]) -> list[Path]:
