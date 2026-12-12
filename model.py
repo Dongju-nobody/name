@@ -9,7 +9,6 @@ BCEWithLogitsLoss.
 
 from __future__ import annotations
 
-import math
 from datetime import datetime
 from pathlib import Path
 
@@ -191,23 +190,14 @@ def _scalar_on_device(value: float, device: torch.device) -> torch.Tensor:
     return torch.tensor(value, dtype=torch.float32).to(device=device)
 
 
-def _log_window_count(window_count: int) -> float:
-    """Natural log of the window count. The image score subtracts this from the max logit."""
-    if window_count < 1:
-        raise RuntimeError("No regions to score.")
-    return math.log(window_count)
-
-
 def image_logits(model: RealAiNet, images: torch.Tensor) -> torch.Tensor:
-    """Return max AI logit minus log(window count) for each image.
+    """Return the maximum window logit for each image.
 
     `images` is (N, 4, H, W). Windows are forwarded one at a time and not
-    stacked. The label stays the image label. Train, val, test, and predict
-    all use this corrected score.
+    stacked. Validation, test, and prediction use this score, so one high
+    window makes the image AI. Training does not; each window is its own sample.
 
-    Eval returns that scalar and does not run a second pass. On DirectML the
-    no-grad scan runs on CPU and only that scalar moves back. The training
-    step does not backward this whole batch; see backward_winning_windows.
+    On DirectML the scan runs on CPU and only the scalar maximum moves back.
     """
     if images.ndim != 4:
         raise ValueError(f"Expected NCHW, got {tuple(images.shape)}")
@@ -215,18 +205,14 @@ def image_logits(model: RealAiNet, images: torch.Tensor) -> torch.Tensor:
     windows = [(y, x) for y in region_origins(height) for x in region_origins(width)]
     if not windows:
         raise RuntimeError("No regions to score.")
-    bias = _log_window_count(len(windows))
     on_cpu = _score_windows_on_cpu(_parameter_device(model))
     scorer = _cpu_scoring_model(model) if on_cpu else model
     scores = []
     try:
         for index in range(batch):
             image = images[index]
-            (y, x), value = _best_window(image, windows, scorer, on_cpu)
-            if model.training:
-                scores.append(model(_one_window(image, y, x))[0] - bias)
-            else:
-                scores.append(_scalar_on_device(value - bias, image.device))
+            _origin, value = _best_window(image, windows, scorer, on_cpu)
+            scores.append(_scalar_on_device(value, image.device))
         return torch.stack(scores)
     finally:
         if on_cpu:
@@ -234,12 +220,12 @@ def image_logits(model: RealAiNet, images: torch.Tensor) -> torch.Tensor:
 
 
 def _backward_on_cpu(device: torch.device) -> bool:
-    """DirectML keeps the winning-window forward. Backward of that window is on CPU."""
+    """DirectML keeps the window forward. Backward of that window is on CPU."""
     return device.type == "privateuseone"
 
 
-def _per_image_loss(criterion: nn.Module, logit: torch.Tensor, label: torch.Tensor) -> torch.Tensor:
-    """BCE of one image. Mean reduction over one element is that image's loss."""
+def _sample_loss(criterion: nn.Module, logit: torch.Tensor, label: torch.Tensor) -> torch.Tensor:
+    """BCE of one window. Mean reduction over one element is that window's loss."""
     target = label.detach().to(device=logit.device, dtype=logit.dtype).reshape(1)
     return criterion(logit.reshape(1), target)
 
@@ -259,64 +245,65 @@ def _add_grads(destination: RealAiNet, source: RealAiNet) -> None:
     source.zero_grad(set_to_none=True)
 
 
-def backward_winning_windows(
-    model: RealAiNet, images: torch.Tensor, labels: torch.Tensor, criterion: nn.Module
+def backward_window_samples(
+    model: RealAiNet,
+    images: torch.Tensor,
+    window_labels: torch.Tensor,
+    criterion: nn.Module,
 ) -> float:
-    """Backward one winning 128px window at a time and return the mean loss.
+    """Backward every 128px window as its own sample and return the mean loss.
 
-    The image score is that window's AI logit minus log(window count). Loss is
-    the mean of the per-image BCEWithLogitsLoss values, and gradients are divided by the batch
-    so one optimizer step matches a single batched backward. On DirectML the
-    forward runs on privateuseone without a graph; the backward replay runs on
-    CPU. Other devices forward and backward on the model device, still one
-    image at a time, so a batch of graphs is never kept.
+    `window_labels` is (N, windows). This does not use the image-level maximum.
+    Gradients are divided by the number of windows so one optimizer step matches
+    a batched mean. On DirectML each window is forwarded on privateuseone
+    without a graph and backpropped on CPU. Other devices forward and backward
+    on the model device, still one window at a time.
     """
     if images.ndim != 4:
         raise ValueError(f"Expected NCHW, got {tuple(images.shape)}")
-    batch = int(images.shape[0])
-    if labels.shape[0] != batch:
-        raise ValueError(f"Expected {batch} labels, got {tuple(labels.shape)}")
+    batch, _, height, width = images.shape
     if batch == 0:
         raise RuntimeError("No images to train.")
-    _, _, height, width = images.shape
     windows = [(y, x) for y in region_origins(height) for x in region_origins(width)]
     if not windows:
         raise RuntimeError("No regions to score.")
-    bias = _log_window_count(len(windows))
-    device = _parameter_device(model)
-    scan_on_cpu = _score_windows_on_cpu(device)
-    replay_on_cpu = _backward_on_cpu(device)
-    cpu_model = _cpu_scoring_model(model) if scan_on_cpu or replay_on_cpu else None
-    scanner = cpu_model if scan_on_cpu and cpu_model is not None else model
+    if tuple(window_labels.shape) != (batch, len(windows)):
+        raise ValueError(
+            f"Expected window labels {(batch, len(windows))}, got {tuple(window_labels.shape)}"
+        )
+    count = batch * len(windows)
+    replay_on_cpu = _backward_on_cpu(_parameter_device(model))
+    cpu_model = _cpu_scoring_model(model) if replay_on_cpu else None
     total = 0.0
     try:
         for index in range(batch):
             image = images[index]
-            (y, x), _value = _best_window(image, windows, scanner, scan_on_cpu)
-            crop = _one_window(image, y, x)
-            if replay_on_cpu:
-                if cpu_model is None:
-                    raise RuntimeError("CPU backward needs a CPU copy of the model.")
-                state = torch.get_rng_state()
-                with torch.no_grad():
-                    forwarded = model(crop)
-                    del forwarded
-                torch.set_rng_state(state)
-                hosted = crop.detach().cpu()
-                del crop
-                logit = cpu_model(hosted) - bias
-                loss_i = _per_image_loss(criterion, logit, labels[index])
-                (loss_i / batch).backward()
-                _add_grads(model, cpu_model)
-                total += float(loss_i.detach().item())
-                del hosted, logit, loss_i
-            else:
-                logit = model(crop) - bias
-                loss_i = _per_image_loss(criterion, logit, labels[index])
-                (loss_i / batch).backward()
-                total += float(loss_i.detach().item())
-                del crop, logit, loss_i
-        return total / batch
+            for window_index, (y, x) in enumerate(windows):
+                crop = _one_window(image, y, x)
+                label = window_labels[index, window_index]
+                if replay_on_cpu:
+                    if cpu_model is None:
+                        raise RuntimeError("CPU backward needs a CPU copy of the model.")
+                    state = torch.get_rng_state()
+                    with torch.no_grad():
+                        forwarded = model(crop)
+                        del forwarded
+                    torch.set_rng_state(state)
+                    hosted = crop.detach().cpu()
+                    del crop
+                    logit = cpu_model(hosted)
+                    loss_i = _sample_loss(criterion, logit, label)
+                    (loss_i / count).backward()
+                    _add_grads(model, cpu_model)
+                    total += float(loss_i.detach().item())
+                    del hosted, logit, loss_i
+                else:
+                    logit = model(crop)
+                    loss_i = _sample_loss(criterion, logit, label)
+                    (loss_i / count).backward()
+                    total += float(loss_i.detach().item())
+                    del crop, logit, loss_i
+        return total / count
     finally:
         if cpu_model is not None:
             del cpu_model

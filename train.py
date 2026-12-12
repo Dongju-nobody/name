@@ -24,13 +24,14 @@ from model import (
     REGION_STRIDE,
     RealAiNet,
     assert_finite_region_loss,
-    backward_winning_windows,
+    backward_window_samples,
     image_logits,
     load_checkpoint,
     non_blocking_for,
     pick_device,
     pin_memory_for,
     new_run_checkpoint_path,
+    region_origins,
     save_best_weights,
 )
 from preprocess import (
@@ -54,6 +55,59 @@ EARLY_STOP_PATIENCE = 3
 # Label 1 is AI. Sigmoid(logit) is P(AI). A probability of 0.5 or higher is "AI 생성".
 AI_LABEL = 1.0
 REAL_LABEL = 0.0
+
+
+def _window_positions(size: int) -> list[tuple[int, int]]:
+    origins = region_origins(size)
+    return [(y, x) for y in origins for x in origins]
+
+
+def real_window_labels(size: int) -> torch.Tensor:
+    """Every window of an untouched photo is real."""
+    return torch.zeros(len(_window_positions(size)), dtype=torch.float32)
+
+
+def blend_window_labels(size: int, feather: int) -> torch.Tensor:
+    """1 when the window meets the feathered border. The pure center is 0."""
+    labels = []
+    for y, x in _window_positions(size):
+        pure_center = (
+            y >= feather
+            and x >= feather
+            and y + REGION_SIZE <= size - feather
+            and x + REGION_SIZE <= size - feather
+        )
+        labels.append(REAL_LABEL if pure_center else AI_LABEL)
+    return torch.tensor(labels, dtype=torch.float32)
+
+
+def patch_window_labels(size: int, top: int, left: int, side: int, feather: int) -> torch.Tensor:
+    """1 when the window meets the patch's feathered edge. Interior and outside are 0."""
+    inner_top = top + feather
+    inner_left = left + feather
+    inner_side = side - 2 * feather
+    labels = []
+    for y, x in _window_positions(size):
+        overlaps = (
+            y < top + side
+            and top < y + REGION_SIZE
+            and x < left + side
+            and left < x + REGION_SIZE
+        )
+        if not overlaps:
+            labels.append(REAL_LABEL)
+            continue
+        if inner_side <= 0:
+            labels.append(AI_LABEL)
+            continue
+        pure_interior = (
+            y >= inner_top
+            and x >= inner_left
+            and y + REGION_SIZE <= inner_top + inner_side
+            and x + REGION_SIZE <= inner_left + inner_side
+        )
+        labels.append(REAL_LABEL if pure_interior else AI_LABEL)
+    return torch.tensor(labels, dtype=torch.float32)
 
 
 def set_seed(seed: int = SEED) -> None:
@@ -208,7 +262,8 @@ class MixedSamples(Dataset):
         kind, source_index = self.samples[index]
         if kind == "false":
             # Untouched cached tensor. This photo is not an ingredient in a true mix.
-            return load_input(self.false_paths[source_index]), torch.tensor(REAL_LABEL)
+            tensor = load_input(self.false_paths[source_index])
+            return tensor, torch.tensor(REAL_LABEL), real_window_labels(int(tensor.shape[-1]))
         rng = mix_rng(self.split, index, self.epoch)
         feather = rng.randint(FEATHER_MIN, FEATHER_MAX)
         if kind == "blend":
@@ -217,12 +272,14 @@ class MixedSamples(Dataset):
             center = _rgb_from_cache(self.reserved_paths[center_index])
             other = _rgb_from_cache(self.reserved_paths[other_index])
             mixed = blend_real_border(center, [other], feather)
+            window_labels = blend_window_labels(int(mixed.shape[-1]), feather)
         else:
             base = _rgb_from_cache(self.reserved_paths[source_index % len(self.reserved_paths)])
             source = _rgb_from_cache(self.ai_paths[source_index % len(self.ai_paths)])
             top, left, side = draw_patch(rng, base.shape[-1], feather)
             mixed = cover_with_patch(base, source, top, left, side, feather)
-        return high_frequency_residual(mixed), torch.tensor(AI_LABEL)
+            window_labels = patch_window_labels(int(mixed.shape[-1]), top, left, side, feather)
+        return high_frequency_residual(mixed), torch.tensor(AI_LABEL), window_labels
 
 
 def make_loader(
@@ -299,16 +356,16 @@ def train_one_epoch(
     total_loss = 0.0
     total_count = 0
     non_blocking = non_blocking_for(device)
-    for inputs, labels in loader:
+    for inputs, _image_labels, window_labels in loader:
         inputs = inputs.to(device, non_blocking=non_blocking)
-        labels = labels.to(device, non_blocking=non_blocking)
+        window_labels = window_labels.to(device, non_blocking=non_blocking)
         optimizer.zero_grad(set_to_none=True)
-        # One winning window at a time. On DirectML that backward runs on CPU.
-        loss_value = backward_winning_windows(model, inputs, labels, criterion)
+        # Each window is one sample. On DirectML its backward runs on CPU.
+        loss_value = backward_window_samples(model, inputs, window_labels, criterion)
         optimizer.step()
-        batch = int(labels.shape[0])
-        total_loss += loss_value * batch
-        total_count += batch
+        count = int(window_labels.shape[0] * window_labels.shape[1])
+        total_loss += loss_value * count
+        total_count += count
     return total_loss / total_count
 
 
@@ -328,7 +385,7 @@ def evaluate(
         "real_as_ai": 0,
     }
     non_blocking = non_blocking_for(device)
-    for inputs, labels in loader:
+    for inputs, labels, _window_labels in loader:
         inputs = inputs.to(device, non_blocking=non_blocking)
         labels = labels.to(device, non_blocking=non_blocking)
         logits = image_logits(model, inputs)
@@ -381,7 +438,11 @@ def run_training(real_dir: Path | str, ai_dir: Path | str) -> None:
         "train redraws patch position and size each epoch; val/test fixed at seed 42",
         flush=True,
     )
-    print(f"region: {REGION_SIZE} stride {REGION_STRIDE}", flush=True)
+    print(
+        f"region: {REGION_SIZE} stride {REGION_STRIDE}; train on each window; "
+        "boundary windows are 1; val/test image score is the max window logit",
+        flush=True,
+    )
 
     generator = torch.Generator()
     generator.manual_seed(SEED)
