@@ -37,6 +37,7 @@ from model import (
 from preprocess import (
     FEATHER_MAX,
     FEATHER_MIN,
+    IMAGE_SIZE,
     blend_real_border,
     cover_with_patch,
     draw_patch,
@@ -108,6 +109,113 @@ def patch_window_labels(size: int, top: int, left: int, side: int, feather: int)
         )
         labels.append(REAL_LABEL if pure_interior else AI_LABEL)
     return torch.tensor(labels, dtype=torch.float32)
+
+
+def _class_indices(labels: torch.Tensor) -> tuple[list[int], list[int]]:
+    flat = labels.detach().reshape(-1).cpu()
+    positive = (flat >= 0.5).nonzero(as_tuple=False).view(-1).tolist()
+    negative = (flat < 0.5).nonzero(as_tuple=False).view(-1).tolist()
+    return positive, negative
+
+
+def _cap_both_classes(
+    positive: list[int], negative: list[int], rng: random.Random
+) -> tuple[list[int], list[int]]:
+    """Offer min(count1, count0) windows of each class from one image."""
+    keep = min(len(positive), len(negative))
+    if len(positive) > keep:
+        positive = rng.sample(positive, keep)
+    if len(negative) > keep:
+        negative = rng.sample(negative, keep)
+    return positive, negative
+
+
+def _sample_covering(
+    offers: list[tuple[int, int]],
+    target: int,
+    must_cover: list[int],
+    rng: random.Random,
+) -> list[tuple[int, int]]:
+    """Sample `target` windows. Each image in `must_cover` keeps one when it fits."""
+    if target == 0:
+        return []
+    if target > len(offers):
+        raise RuntimeError(f"Cannot sample {target} windows from {len(offers)}.")
+    if target == len(offers):
+        return list(offers)
+    by_image: dict[int, list[int]] = {}
+    for image, window in offers:
+        by_image.setdefault(image, []).append(window)
+    selected: list[tuple[int, int]] = []
+    cover = [image for image in must_cover if by_image.get(image)]
+    if len(cover) > target:
+        cover = rng.sample(cover, target)
+    for image in cover:
+        selected.append((image, rng.choice(by_image[image])))
+    need = target - len(selected)
+    if need:
+        taken = set(selected)
+        pool = [item for item in offers if item not in taken]
+        if need > len(pool):
+            raise RuntimeError(f"Cannot sample {need} windows from {len(pool)}.")
+        selected.extend(rng.sample(pool, need))
+    return selected
+
+
+def build_epoch_loss_masks(rows: list[torch.Tensor], rng: random.Random) -> list[torch.Tensor]:
+    """Pick an equal number of label-1 and label-0 windows for this epoch.
+
+    An image with both classes offers min(count1, count0) of each. An image with
+    only one class still offers its windows, so an untouched real is not dropped.
+    The larger pool is sampled down to the smaller pool. While that sample has
+    room, every all-real image keeps at least one label-0 window.
+    """
+    offer1: list[tuple[int, int]] = []
+    offer0: list[tuple[int, int]] = []
+    only0: list[int] = []
+    only1: list[int] = []
+    for image, labels in enumerate(rows):
+        positive, negative = _class_indices(labels)
+        if positive and negative:
+            positive, negative = _cap_both_classes(positive, negative, rng)
+            offer1.extend((image, window) for window in positive)
+            offer0.extend((image, window) for window in negative)
+        elif negative:
+            only0.append(image)
+            offer0.extend((image, window) for window in negative)
+        elif positive:
+            only1.append(image)
+            offer1.extend((image, window) for window in positive)
+    target = min(len(offer1), len(offer0))
+    if len(offer1) > target:
+        chosen1 = _sample_covering(offer1, target, only1, rng)
+        chosen0 = list(offer0)
+    elif len(offer0) > target:
+        chosen1 = list(offer1)
+        chosen0 = _sample_covering(offer0, target, only0, rng)
+    else:
+        chosen1 = list(offer1)
+        chosen0 = list(offer0)
+    if len(chosen1) != len(chosen0):
+        raise RuntimeError("Epoch loss did not keep an equal window count.")
+    picked: list[list[int]] = [[] for _ in rows]
+    for image, window in [*chosen1, *chosen0]:
+        picked[image].append(window)
+    masks: list[torch.Tensor] = []
+    for image, labels in enumerate(rows):
+        mask = torch.zeros(int(labels.reshape(-1).numel()), dtype=torch.bool)
+        if picked[image]:
+            mask[picked[image]] = True
+        masks.append(mask)
+    if target >= len(only0):
+        for image in only0:
+            if not bool(masks[image].any()):
+                raise RuntimeError("An untouched real contributed no label-0 windows.")
+    if target >= len(only1):
+        for image in only1:
+            if not bool(masks[image].any()):
+                raise RuntimeError("A label-1-only image contributed no windows.")
+    return masks
 
 
 def set_seed(seed: int = SEED) -> None:
@@ -258,28 +366,50 @@ class MixedSamples(Dataset):
     def __len__(self) -> int:
         return len(self.samples)
 
-    def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def _sample_draw(self, index: int) -> tuple[str, int, int, tuple[int, int, int] | None]:
+        """Kind, source index, feather, and patch rectangle. False samples have no mix."""
         kind, source_index = self.samples[index]
+        if kind == "false":
+            return kind, source_index, 0, None
+        rng = mix_rng(self.split, index, self.epoch)
+        feather = rng.randint(FEATHER_MIN, FEATHER_MAX)
+        if kind == "blend":
+            return kind, source_index, feather, None
+        return kind, source_index, feather, draw_patch(rng, IMAGE_SIZE, feather)
+
+    def window_labels_for(self, index: int) -> torch.Tensor:
+        """Labels for this epoch's draw. Does not open an image file."""
+        kind, _source_index, feather, patch = self._sample_draw(index)
+        if kind == "false":
+            return real_window_labels(IMAGE_SIZE)
+        if kind == "blend":
+            return blend_window_labels(IMAGE_SIZE, feather)
+        if patch is None:
+            raise RuntimeError("A patch sample needs a patch rectangle.")
+        top, left, side = patch
+        return patch_window_labels(IMAGE_SIZE, top, left, side, feather)
+
+    def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        kind, source_index, feather, patch = self._sample_draw(index)
+        window_labels = self.window_labels_for(index)
         if kind == "false":
             # Untouched cached tensor. This photo is not an ingredient in a true mix.
             tensor = load_input(self.false_paths[source_index])
-            return tensor, torch.tensor(REAL_LABEL), real_window_labels(int(tensor.shape[-1]))
-        rng = mix_rng(self.split, index, self.epoch)
-        feather = rng.randint(FEATHER_MIN, FEATHER_MAX)
+            return tensor, torch.tensor(REAL_LABEL), window_labels, index
         if kind == "blend":
             center_index = source_index % len(self.reserved_paths)
             other_index = (center_index + 1) % len(self.reserved_paths)
             center = _rgb_from_cache(self.reserved_paths[center_index])
             other = _rgb_from_cache(self.reserved_paths[other_index])
             mixed = blend_real_border(center, [other], feather)
-            window_labels = blend_window_labels(int(mixed.shape[-1]), feather)
         else:
+            if patch is None:
+                raise RuntimeError("A patch sample needs a patch rectangle.")
             base = _rgb_from_cache(self.reserved_paths[source_index % len(self.reserved_paths)])
             source = _rgb_from_cache(self.ai_paths[source_index % len(self.ai_paths)])
-            top, left, side = draw_patch(rng, base.shape[-1], feather)
+            top, left, side = patch
             mixed = cover_with_patch(base, source, top, left, side, feather)
-            window_labels = patch_window_labels(int(mixed.shape[-1]), top, left, side, feather)
-        return high_frequency_residual(mixed), torch.tensor(AI_LABEL), window_labels
+        return high_frequency_residual(mixed), torch.tensor(AI_LABEL), window_labels, index
 
 
 def make_loader(
@@ -352,20 +482,32 @@ def train_one_epoch(
     epoch: int,
 ) -> float:
     model.train()
-    loader.dataset.set_epoch(epoch)
+    dataset = loader.dataset
+    dataset.set_epoch(epoch)
+    # One draw for the epoch. Untouched reals stay in the label-0 side of that draw.
+    rows = [dataset.window_labels_for(index) for index in range(len(dataset))]
+    masks = build_epoch_loss_masks(rows, random.Random(f"{SEED}:loss-windows:{epoch}"))
     total_loss = 0.0
     total_count = 0
     non_blocking = non_blocking_for(device)
-    for inputs, _image_labels, window_labels in loader:
+    for inputs, _image_labels, window_labels, indices in loader:
+        for local, index in enumerate(indices.tolist()):
+            if not torch.equal(window_labels[local].cpu(), rows[int(index)]):
+                raise RuntimeError("Window labels changed after the epoch draw.")
+        window_mask = torch.stack([masks[int(index)] for index in indices.tolist()])
+        count = int(window_mask.sum().item())
+        if count == 0:
+            continue
         inputs = inputs.to(device, non_blocking=non_blocking)
         window_labels = window_labels.to(device, non_blocking=non_blocking)
         optimizer.zero_grad(set_to_none=True)
-        # Each window is one sample. On DirectML its backward runs on CPU.
-        loss_value = backward_window_samples(model, inputs, window_labels, criterion)
+        # Selected windows only. On DirectML their backward runs on CPU.
+        loss_value = backward_window_samples(model, inputs, window_labels, criterion, window_mask)
         optimizer.step()
-        count = int(window_labels.shape[0] * window_labels.shape[1])
         total_loss += loss_value * count
         total_count += count
+    if total_count == 0:
+        raise RuntimeError("Training loss had no windows.")
     return total_loss / total_count
 
 
@@ -385,7 +527,7 @@ def evaluate(
         "real_as_ai": 0,
     }
     non_blocking = non_blocking_for(device)
-    for inputs, labels, _window_labels in loader:
+    for inputs, labels, _window_labels, _indices in loader:
         inputs = inputs.to(device, non_blocking=non_blocking)
         labels = labels.to(device, non_blocking=non_blocking)
         logits = image_logits(model, inputs)
@@ -439,8 +581,11 @@ def run_training(real_dir: Path | str, ai_dir: Path | str) -> None:
         flush=True,
     )
     print(
-        f"region: {REGION_SIZE} stride {REGION_STRIDE}; train on each window; "
-        "boundary windows are 1; val/test image score is the max window logit",
+        f"region: {REGION_SIZE} stride {REGION_STRIDE}; boundary windows are 1; "
+        "train loss matches label-0 and label-1 counts over the epoch; "
+        "both-class images offer min(count1, count0) of each; "
+        "untouched reals contribute label-0 windows; redraw each epoch; "
+        "val/test/predict image score is the max window logit over every window",
         flush=True,
     )
 
