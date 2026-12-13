@@ -18,13 +18,12 @@ import torch.nn.functional as F
 
 CHECKPOINT_PATH = Path(__file__).resolve().parent / "checkpoints" / "best.pt"
 
-# 512 ends at 4x4 and 768 ends at 6x6. The pool below makes both 4x4x64.
+# A 64px window ends at 1x1x64. The head still sees 4x4x64 (1024 inputs).
 FEATURE_CHANNELS = 64
 FEATURE_SIZE = 4
-# 128 keeps a ~64px patch from being averaged across the whole 768 image.
-# Stride 128 steps to the next window. A 768 image is 6 by 6 of these.
-REGION_SIZE = 128
-REGION_STRIDE = 128
+# Non-overlapping windows. Stride 64 steps to the next one. A 768 image is 12 by 12.
+REGION_SIZE = 64
+REGION_STRIDE = 64
 # Each window is forwarded alone and released before the next. Do not stack them.
 REGION_CHUNK = 1
 
@@ -43,7 +42,6 @@ class RealAiNet(nn.Module):
             nn.ReLU(inplace=True),
             nn.Conv2d(FEATURE_CHANNELS, FEATURE_CHANNELS, kernel_size=3, stride=2, padding=1),
             nn.ReLU(inplace=True),
-            nn.MaxPool2d(kernel_size=2),
         )
         self.head = nn.Sequential(
             nn.AdaptiveAvgPool2d((FEATURE_SIZE, FEATURE_SIZE)),
@@ -56,7 +54,7 @@ class RealAiNet(nn.Module):
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         # (N,) logits. Do not run sigmoid here.
         features = self.backbone(inputs)
-        # A 128px region ends at 1x1. DirectML adaptive_avg_pool2d returns NaN
+        # A 64px window ends at 1x1. DirectML adaptive_avg_pool2d returns NaN
         # when asked to upsample that map to 4x4, so repeat it to 4x4 first.
         if features.shape[-2] < FEATURE_SIZE or features.shape[-1] < FEATURE_SIZE:
             features = _match_adaptive_upsample(features)
@@ -251,7 +249,7 @@ def backward_window_samples(
     window_labels: torch.Tensor,
     criterion: nn.Module,
 ) -> float:
-    """Backward every 128px window as its own sample and return the mean loss.
+    """Backward every 64px window as its own sample and return the mean loss.
 
     `window_labels` is (N, windows). This does not use the image-level maximum.
     Gradients are divided by the number of windows so one optimizer step matches
