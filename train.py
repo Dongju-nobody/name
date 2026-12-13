@@ -25,7 +25,6 @@ from model import (
     RealAiNet,
     assert_finite_region_loss,
     backward_window_samples,
-    image_logits,
     load_checkpoint,
     non_blocking_for,
     pick_device,
@@ -33,6 +32,7 @@ from model import (
     new_run_checkpoint_path,
     region_origins,
     save_best_weights,
+    window_logits,
 )
 from preprocess import (
     FEATHER_MAX,
@@ -515,6 +515,12 @@ def train_one_epoch(
 def evaluate(
     model: RealAiNet, loader: DataLoader, criterion: nn.Module, device: torch.device
 ) -> tuple[float, dict[str, float | int]]:
+    """Score every window. Loss and rates count windows, not the photo.
+
+    A real-only window is label 0. A window that contains a blend border or a
+    patch feather is label 1. Early stopping reads this mean window loss.
+    Prediction of a later unseen photo stays the max window logit.
+    """
     model.eval()
     total_loss = 0.0
     total_count = 0
@@ -527,15 +533,25 @@ def evaluate(
         "real_as_ai": 0,
     }
     non_blocking = non_blocking_for(device)
-    for inputs, labels, _window_labels, _indices in loader:
+    for inputs, _image_labels, window_labels, _indices in loader:
         inputs = inputs.to(device, non_blocking=non_blocking)
-        labels = labels.to(device, non_blocking=non_blocking)
-        logits = image_logits(model, inputs)
-        loss = criterion(logits, labels)
-        batch = int(labels.shape[0])
-        total_loss += loss.item() * batch
-        total_count += batch
-        accumulate_metrics(logits, labels, counts)
+        window_labels = window_labels.to(device, non_blocking=non_blocking)
+        logits = window_logits(model, inputs)
+        if tuple(logits.shape) != tuple(window_labels.shape):
+            raise RuntimeError(
+                f"Window logits {tuple(logits.shape)} do not match labels {tuple(window_labels.shape)}."
+            )
+        flat_logits = logits.reshape(-1)
+        flat_labels = window_labels.reshape(-1)
+        count = int(flat_labels.numel())
+        if count == 0:
+            continue
+        loss = criterion(flat_logits, flat_labels)
+        total_loss += loss.item() * count
+        total_count += count
+        accumulate_metrics(flat_logits, flat_labels, counts)
+    if total_count == 0:
+        raise RuntimeError("Validation loss had no windows.")
     return total_loss / total_count, rates(counts)
 
 
@@ -585,7 +601,9 @@ def run_training(real_dir: Path | str, ai_dir: Path | str) -> None:
         "train loss matches label-0 and label-1 counts over the epoch; "
         "both-class images offer min(count1, count0) of each; "
         "untouched reals contribute label-0 windows; redraw each epoch; "
-        "val/test/predict image score is the max window logit over every window",
+        "val/test score every window (accuracy, false_real_rate, false_ai_rate, val_loss); "
+        "early stop follows that window val_loss; "
+        "predict of a later unseen photo is the max window logit",
         flush=True,
     )
 
@@ -610,6 +628,7 @@ def run_training(real_dir: Path | str, ai_dir: Path | str) -> None:
     run_path: Path | None = None
     for epoch in range(1, MAX_EPOCHS + 1):
         train_loss = train_one_epoch(model, train_loader, criterion, optimizer, device, epoch)
+        # Window mean BCE. Early stopping follows this, not an image max logit.
         val_loss, val_metrics = evaluate(model, val_loader, criterion, device)
         print(
             f"epoch {epoch}/{MAX_EPOCHS}  train_loss {train_loss:.4f}  "
