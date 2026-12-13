@@ -10,6 +10,7 @@ Example (Windows):
 from __future__ import annotations
 
 import argparse
+import math
 import random
 from pathlib import Path
 
@@ -23,8 +24,10 @@ from model import (
     REGION_SIZE,
     REGION_STRIDE,
     RealAiNet,
+    assert_cell_repeat_alignment,
     assert_finite_region_loss,
     backward_window_samples,
+    image_logits,
     load_checkpoint,
     non_blocking_for,
     pick_device,
@@ -33,18 +36,23 @@ from model import (
     region_origins,
     save_best_weights,
     window_logits,
+    window_targets,
 )
 from preprocess import (
     FEATHER_MAX,
     FEATHER_MIN,
     IMAGE_SIZE,
+    blend_pixel_mask,
     blend_real_border,
+    border_feather_alpha,
     cover_with_patch,
     draw_patch,
     drop_unreadable,
     high_frequency_residual,
     list_images,
     load_input,
+    mixed_pixel_mask,
+    patch_pixel_mask,
 )
 
 SEED = 42
@@ -63,52 +71,13 @@ def _window_positions(size: int) -> list[tuple[int, int]]:
     return [(y, x) for y in origins for x in origins]
 
 
-def real_window_labels(size: int) -> torch.Tensor:
-    """Every window of an untouched photo is real."""
-    return torch.zeros(len(_window_positions(size)), dtype=torch.float32)
-
-
-def blend_window_labels(size: int, feather: int) -> torch.Tensor:
-    """1 when the window meets the feathered border. The pure center is 0."""
-    labels = []
-    for y, x in _window_positions(size):
-        pure_center = (
-            y >= feather
-            and x >= feather
-            and y + REGION_SIZE <= size - feather
-            and x + REGION_SIZE <= size - feather
-        )
-        labels.append(REAL_LABEL if pure_center else AI_LABEL)
-    return torch.tensor(labels, dtype=torch.float32)
-
-
-def patch_window_labels(size: int, top: int, left: int, side: int, feather: int) -> torch.Tensor:
-    """1 when the window meets the patch's feathered edge. Interior and outside are 0."""
-    inner_top = top + feather
-    inner_left = left + feather
-    inner_side = side - 2 * feather
-    labels = []
-    for y, x in _window_positions(size):
-        overlaps = (
-            y < top + side
-            and top < y + REGION_SIZE
-            and x < left + side
-            and left < x + REGION_SIZE
-        )
-        if not overlaps:
-            labels.append(REAL_LABEL)
-            continue
-        if inner_side <= 0:
-            labels.append(AI_LABEL)
-            continue
-        pure_interior = (
-            y >= inner_top
-            and x >= inner_left
-            and y + REGION_SIZE <= inner_top + inner_side
-            and x + REGION_SIZE <= inner_left + inner_side
-        )
-        labels.append(REAL_LABEL if pure_interior else AI_LABEL)
-    return torch.tensor(labels, dtype=torch.float32)
+def boundary_window_flags(pixel_mask: torch.Tensor) -> torch.Tensor:
+    """1 when the window contains a mixed pixel. 0 when every pixel in it is 0."""
+    flags = []
+    for y, x in _window_positions(int(pixel_mask.shape[-1])):
+        crop = pixel_mask[y : y + REGION_SIZE, x : x + REGION_SIZE]
+        flags.append(AI_LABEL if bool((crop >= 0.5).any()) else REAL_LABEL)
+    return torch.tensor(flags, dtype=torch.float32)
 
 
 def _class_indices(labels: torch.Tensor) -> tuple[list[int], list[int]]:
@@ -163,12 +132,13 @@ def _sample_covering(
 
 
 def build_epoch_loss_masks(rows: list[torch.Tensor], rng: random.Random) -> list[torch.Tensor]:
-    """Pick an equal number of label-1 and label-0 windows for this epoch.
+    """Pick an equal number of boundary and real windows for this epoch.
 
-    An image with both classes offers min(count1, count0) of each. An image with
-    only one class still offers its windows, so an untouched real is not dropped.
-    The larger pool is sampled down to the smaller pool. While that sample has
-    room, every all-real image keeps at least one label-0 window.
+    A boundary window contains a mixed pixel. A real window does not. An image
+    with both kinds offers min(count1, count0) of each. An image with only one
+    kind still offers its windows, so an untouched real is not dropped. The
+    larger pool is sampled down to the smaller pool. While that sample has
+    room, every all-real image keeps at least one real window.
     """
     offer1: list[tuple[int, int]] = []
     offer0: list[tuple[int, int]] = []
@@ -377,25 +347,29 @@ class MixedSamples(Dataset):
             return kind, source_index, feather, None
         return kind, source_index, feather, draw_patch(rng, IMAGE_SIZE, feather)
 
-    def window_labels_for(self, index: int) -> torch.Tensor:
-        """Labels for this epoch's draw. Does not open an image file."""
+    def pixel_mask_for(self, index: int) -> torch.Tensor:
+        """Pixel labels for this epoch's draw. Does not open an image file.
+
+        1 only where the compositing alpha mixes two photos. Pure patch interior
+        and untouched photos are 0.
+        """
         kind, _source_index, feather, patch = self._sample_draw(index)
         if kind == "false":
-            return real_window_labels(IMAGE_SIZE)
+            return torch.zeros(IMAGE_SIZE, IMAGE_SIZE, dtype=torch.float32)
         if kind == "blend":
-            return blend_window_labels(IMAGE_SIZE, feather)
+            return blend_pixel_mask(IMAGE_SIZE, feather)
         if patch is None:
             raise RuntimeError("A patch sample needs a patch rectangle.")
         top, left, side = patch
-        return patch_window_labels(IMAGE_SIZE, top, left, side, feather)
+        return patch_pixel_mask(IMAGE_SIZE, top, left, side, feather)
 
     def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
         kind, source_index, feather, patch = self._sample_draw(index)
-        window_labels = self.window_labels_for(index)
+        pixel_mask = self.pixel_mask_for(index)
         if kind == "false":
             # Untouched cached tensor. This photo is not an ingredient in a true mix.
             tensor = load_input(self.false_paths[source_index])
-            return tensor, torch.tensor(REAL_LABEL), window_labels, index
+            return tensor, torch.tensor(REAL_LABEL), pixel_mask, index
         if kind == "blend":
             center_index = source_index % len(self.reserved_paths)
             other_index = (center_index + 1) % len(self.reserved_paths)
@@ -409,7 +383,7 @@ class MixedSamples(Dataset):
             source = _rgb_from_cache(self.ai_paths[source_index % len(self.ai_paths)])
             top, left, side = patch
             mixed = cover_with_patch(base, source, top, left, side, feather)
-        return high_frequency_residual(mixed), torch.tensor(AI_LABEL), window_labels, index
+        return high_frequency_residual(mixed), torch.tensor(AI_LABEL), pixel_mask, index
 
 
 def make_loader(
@@ -484,25 +458,27 @@ def train_one_epoch(
     model.train()
     dataset = loader.dataset
     dataset.set_epoch(epoch)
-    # One draw for the epoch. Untouched reals stay in the label-0 side of that draw.
-    rows = [dataset.window_labels_for(index) for index in range(len(dataset))]
-    masks = build_epoch_loss_masks(rows, random.Random(f"{SEED}:loss-windows:{epoch}"))
+    # One draw for the epoch. Boundary windows are those that contain a mixed pixel.
+    rows = [dataset.pixel_mask_for(index) for index in range(len(dataset))]
+    flags = [boundary_window_flags(mask) for mask in rows]
+    masks = build_epoch_loss_masks(flags, random.Random(f"{SEED}:loss-windows:{epoch}"))
     total_loss = 0.0
     total_count = 0
     non_blocking = non_blocking_for(device)
-    for inputs, _image_labels, window_labels, indices in loader:
+    for inputs, _image_labels, pixel_labels, indices in loader:
         for local, index in enumerate(indices.tolist()):
-            if not torch.equal(window_labels[local].cpu(), rows[int(index)]):
-                raise RuntimeError("Window labels changed after the epoch draw.")
+            if not torch.equal(pixel_labels[local].cpu(), rows[int(index)]):
+                raise RuntimeError("Pixel labels changed after the epoch draw.")
         window_mask = torch.stack([masks[int(index)] for index in indices.tolist()])
         count = int(window_mask.sum().item())
         if count == 0:
             continue
         inputs = inputs.to(device, non_blocking=non_blocking)
-        window_labels = window_labels.to(device, non_blocking=non_blocking)
+        pixel_labels = pixel_labels.to(device, non_blocking=non_blocking)
         optimizer.zero_grad(set_to_none=True)
-        # Selected windows only. On DirectML their backward runs on CPU.
-        loss_value = backward_window_samples(model, inputs, window_labels, criterion, window_mask)
+        # Selected windows only. Loss is the mean over their pixels.
+        # On DirectML their backward runs on CPU.
+        loss_value = backward_window_samples(model, inputs, pixel_labels, criterion, window_mask)
         optimizer.step()
         total_loss += loss_value * count
         total_count += count
@@ -515,11 +491,11 @@ def train_one_epoch(
 def evaluate(
     model: RealAiNet, loader: DataLoader, criterion: nn.Module, device: torch.device
 ) -> tuple[float, dict[str, float | int]]:
-    """Score every window. Loss and rates count windows, not the photo.
+    """Score every pixel of every window. Loss and rates count pixels, not the photo.
 
-    A real-only window is label 0. A window that contains a blend border or a
-    patch feather is label 1. Early stopping reads this mean window loss.
-    Prediction of a later unseen photo stays the max window logit.
+    A pixel is 1 only where two photos are mixed. Pure patch interior and
+    untouched real are 0. Early stopping reads this mean pixel loss.
+    Prediction of a later unseen photo stays the max pixel logit.
     """
     model.eval()
     total_loss = 0.0
@@ -533,16 +509,17 @@ def evaluate(
         "real_as_ai": 0,
     }
     non_blocking = non_blocking_for(device)
-    for inputs, _image_labels, window_labels, _indices in loader:
+    for inputs, _image_labels, pixel_labels, _indices in loader:
         inputs = inputs.to(device, non_blocking=non_blocking)
-        window_labels = window_labels.to(device, non_blocking=non_blocking)
+        pixel_labels = pixel_labels.to(device, non_blocking=non_blocking)
         logits = window_logits(model, inputs)
-        if tuple(logits.shape) != tuple(window_labels.shape):
+        targets = window_targets(pixel_labels)
+        if tuple(logits.shape) != tuple(targets.shape):
             raise RuntimeError(
-                f"Window logits {tuple(logits.shape)} do not match labels {tuple(window_labels.shape)}."
+                f"Pixel logits {tuple(logits.shape)} do not match labels {tuple(targets.shape)}."
             )
         flat_logits = logits.reshape(-1)
-        flat_labels = window_labels.reshape(-1)
+        flat_labels = targets.reshape(-1)
         count = int(flat_labels.numel())
         if count == 0:
             continue
@@ -551,8 +528,144 @@ def evaluate(
         total_count += count
         accumulate_metrics(flat_logits, flat_labels, counts)
     if total_count == 0:
-        raise RuntimeError("Validation loss had no windows.")
+        raise RuntimeError("Validation loss had no pixels.")
     return total_loss / total_count, rates(counts)
+
+
+def check_cpu_blend_pixel_loss() -> None:
+    """One 768 blend on CPU: mixed pixels are 1, a pixel outside the feather is 0, loss is finite.
+
+    The check also locks the 64x64 map to the window, a pure patch interior at 0,
+    and an equal count of boundary versus real windows. It does not touch the training RNG.
+    """
+    with torch.random.fork_rng():
+        torch.manual_seed(0)
+        feather = 15
+        generator = torch.Generator().manual_seed(0)
+        center = torch.rand(3, IMAGE_SIZE, IMAGE_SIZE, generator=generator)
+        other = torch.rand(3, IMAGE_SIZE, IMAGE_SIZE, generator=generator)
+        blended = blend_real_border(center, [other], feather)
+        alpha = border_feather_alpha(IMAGE_SIZE, feather)
+        mask = blend_pixel_mask(IMAGE_SIZE, feather)
+        mixed = (alpha > 0) & (alpha < 1)
+        if mask.shape != (IMAGE_SIZE, IMAGE_SIZE) or not torch.equal(mask.bool(), mixed):
+            raise SystemExit("Blend mask is not 1 only where two photos are mixed.")
+        outside = IMAGE_SIZE // 2
+        if float(mask[outside, outside]) != 0.0 or float(mask[feather, outside]) != 0.0:
+            raise SystemExit("A pixel outside the feather is not 0.")
+        band = feather // 2
+        if float(mask[band, outside]) != 1.0 or float(mask[0, outside]) != 0.0:
+            raise SystemExit("A mixed pixel is not 1, or the unmixed edge is not 0.")
+        if not torch.allclose(blended[:, outside, outside], center[:, outside, outside]):
+            raise SystemExit("The blend center does not match the center photo.")
+        if not torch.allclose(blended[:, 0, outside], other[:, 0, outside]):
+            raise SystemExit("The blend edge does not match the other photo.")
+        expected_mix = center[:, band, outside] * alpha[band, outside] + other[:, band, outside] * (
+            1.0 - alpha[band, outside]
+        )
+        if not torch.allclose(blended[:, band, outside], expected_mix):
+            raise SystemExit("A mixed pixel is not the compositing blend.")
+        if not torch.equal(mask, mixed_pixel_mask(alpha)):
+            raise SystemExit("Blend labels do not use the compositing alpha.")
+
+        top, left, side = 200, 180, 160
+        base = torch.rand(3, IMAGE_SIZE, IMAGE_SIZE, generator=generator)
+        source = torch.rand(3, IMAGE_SIZE, IMAGE_SIZE, generator=generator)
+        covered = cover_with_patch(base, source, top, left, side, feather)
+        patch_mask = patch_pixel_mask(IMAGE_SIZE, top, left, side, feather)
+        interior_y, interior_x = top + side // 2, left + side // 2
+        if float(patch_mask[interior_y, interior_x]) != 0.0:
+            raise SystemExit("Pure patch interior is not 0.")
+        if float(patch_mask[top + band, left + side // 2]) != 1.0:
+            raise SystemExit("A mixed patch pixel is not 1.")
+        if float(patch_mask[0, 0]) != 0.0:
+            raise SystemExit("A pixel outside the patch is not 0.")
+        if not torch.allclose(covered[:, interior_y, interior_x], source[:, interior_y, interior_x]):
+            raise SystemExit("Pure patch interior is not the source photo.")
+
+        assert_cell_repeat_alignment()
+        flags = boundary_window_flags(mask)
+        positions = _window_positions(IMAGE_SIZE)
+        corner = positions.index((0, 0))
+        center_window = positions.index((384, 384))
+        if float(flags[corner]) != 1.0 or float(flags[center_window]) != 0.0:
+            raise SystemExit("Boundary windows are not the ones that contain mixed pixels.")
+        if int((flags >= 0.5).sum()) != 44 or int((flags < 0.5).sum()) != 100:
+            raise SystemExit(
+                "Expected 44 boundary and 100 real windows on the 768 blend, got "
+                f"{int((flags >= 0.5).sum())} and {int((flags < 0.5).sum())}."
+            )
+        real_flags = boundary_window_flags(torch.zeros(IMAGE_SIZE, IMAGE_SIZE))
+        epoch_masks = build_epoch_loss_masks([flags, real_flags], random.Random(0))
+        n_boundary = 0
+        n_real = 0
+        for chosen, row_flags in zip(epoch_masks, (flags, real_flags), strict=True):
+            picked = chosen.nonzero(as_tuple=False).view(-1)
+            values = row_flags[picked]
+            n_boundary += int((values >= 0.5).sum())
+            n_real += int((values < 0.5).sum())
+        if n_boundary != n_real or n_boundary == 0 or not bool(epoch_masks[1].any()):
+            raise SystemExit(
+                f"Epoch sampler picked {n_boundary} boundary and {n_real} real windows."
+            )
+        gathered = window_targets(mask.unsqueeze(0))
+        sample_origin = (128, 192)
+        sample_index = positions.index(sample_origin)
+        y2, x2 = sample_origin
+        if not torch.equal(gathered[0, sample_index], mask[y2 : y2 + REGION_SIZE, x2 : x2 + REGION_SIZE]):
+            raise SystemExit("A window's pixel labels are not mask[y:y+64, x:x+64].")
+
+        model = RealAiNet().cpu()
+        wide: list[tuple[int, ...]] = []
+
+        def _watch(_module, _inputs, output):
+            if isinstance(output, torch.Tensor) and output.ndim > 4:
+                wide.append(tuple(output.shape))
+
+        handles = [module.register_forward_hook(_watch) for module in model.modules()]
+        try:
+            model.eval()
+            image = high_frequency_residual(blended).unsqueeze(0)
+            y, x = 0, 0
+            with torch.no_grad():
+                logits = model(image[:, :, y : y + REGION_SIZE, x : x + REGION_SIZE])
+            if tuple(logits.shape) != (1, REGION_SIZE, REGION_SIZE):
+                raise SystemExit(f"Window forward returned {tuple(logits.shape)}, not (1, 64, 64).")
+            target = mask[y : y + REGION_SIZE, x : x + REGION_SIZE]
+            if float(target[63, 63]) != float(mask[y + 63, x + 63]) or float(target[63, 63]) != 0.0:
+                raise SystemExit("logit[63, 63] is not the window pixel outside the feather.")
+            if float(target[band, 32]) != 1.0:
+                raise SystemExit("A mixed pixel inside the corner window is not 1.")
+            loss = nn.functional.binary_cross_entropy_with_logits(logits.reshape(-1), target.reshape(-1))
+            if not torch.isfinite(logits).all() or not math.isfinite(float(loss)):
+                raise SystemExit("Pixel BCE on the 768 blend was not finite.")
+            score = image_logits(model, image)
+            if tuple(score.shape) != (1,) or not math.isfinite(float(score)):
+                raise SystemExit("The image score is not one finite max pixel logit.")
+            model.train()
+            window_mask = torch.zeros(1, flags.numel(), dtype=torch.bool)
+            window_mask[0, corner] = True
+            window_mask[0, center_window] = True
+            trained = backward_window_samples(
+                model, image, mask.unsqueeze(0), nn.BCEWithLogitsLoss(), window_mask
+            )
+        finally:
+            for handle in handles:
+                handle.remove()
+        grads_ok = all(
+            parameter.grad is not None and torch.isfinite(parameter.grad).all()
+            for parameter in model.parameters()
+        )
+        if not math.isfinite(trained) or not grads_ok:
+            raise SystemExit("CPU backward of the blend windows was not finite.")
+        if wide:
+            raise SystemExit(f"A module returned a tensor above 4D: {wide[0]}")
+        print(
+            f"blend pixel check: feather {feather} mixed {int(mixed.sum())} "
+            f"outside_feather 0 loss {float(loss):.4f} "
+            f"map logit[i, j] = mask[y+i, x+j]",
+            flush=True,
+        )
 
 
 def run_training(real_dir: Path | str, ai_dir: Path | str) -> None:
@@ -561,6 +674,7 @@ def run_training(real_dir: Path | str, ai_dir: Path | str) -> None:
     train.py and train.ipynb both call this, so the split, mixes, optimizer, and early stop match.
     """
     set_seed(SEED)
+    check_cpu_blend_pixel_loss()
     ai_dir_path = Path(ai_dir)
     listed_real = list_images(Path(real_dir))
     # One AI label for every image under this tree, including dalle3, firefly, and stable-diffusion-xl.
@@ -597,13 +711,14 @@ def run_training(real_dir: Path | str, ai_dir: Path | str) -> None:
         flush=True,
     )
     print(
-        f"region: {REGION_SIZE} stride {REGION_STRIDE}; boundary windows are 1; "
-        "train loss matches label-0 and label-1 counts over the epoch; "
-        "both-class images offer min(count1, count0) of each; "
-        "untouched reals contribute label-0 windows; redraw each epoch; "
-        "val/test score every window (accuracy, false_real_rate, false_ai_rate, val_loss); "
-        "early stop follows that window val_loss; "
-        "predict of a later unseen photo is the max window logit",
+        f"region: {REGION_SIZE} stride {REGION_STRIDE}; "
+        "each window returns a 64x64 logit map aligned to the blend mask; "
+        "a pixel is 1 only where two photos mix; "
+        "train loss is mean BCE over pixels in an equal count of boundary and real windows; "
+        "boundary windows contain a mixed pixel; "
+        "val/test score every pixel (accuracy, false_real_rate, false_ai_rate, val_loss); "
+        "early stop follows that pixel val_loss; "
+        "predict of a later unseen photo is the max pixel logit",
         flush=True,
     )
 
@@ -628,7 +743,7 @@ def run_training(real_dir: Path | str, ai_dir: Path | str) -> None:
     run_path: Path | None = None
     for epoch in range(1, MAX_EPOCHS + 1):
         train_loss = train_one_epoch(model, train_loader, criterion, optimizer, device, epoch)
-        # Window mean BCE. Early stopping follows this, not an image max logit.
+        # Pixel mean BCE. Early stopping follows this, not an image max logit.
         val_loss, val_metrics = evaluate(model, val_loader, criterion, device)
         print(
             f"epoch {epoch}/{MAX_EPOCHS}  train_loss {train_loss:.4f}  "
