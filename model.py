@@ -158,12 +158,11 @@ def _scalar_from_window(model: RealAiNet, crop: torch.Tensor) -> float:
     return value
 
 
-def _best_window(
+def _window_values(
     image: torch.Tensor, windows: list[tuple[int, int]], scorer: RealAiNet, on_cpu: bool
-) -> tuple[tuple[int, int], float]:
-    """Highest AI logit. Each window's crop and logit are gone before the next."""
-    best_value: float | None = None
-    best_origin: tuple[int, int] | None = None
+) -> list[float]:
+    """One logit per window. Each crop is released before the next window."""
+    values: list[float] = []
     with torch.no_grad():
         for start in range(0, len(windows), REGION_CHUNK):
             for y, x in windows[start : start + REGION_CHUNK]:
@@ -171,50 +170,57 @@ def _best_window(
                 if on_cpu:
                     hosted = crop.detach().cpu()
                     del crop
-                    value = _scalar_from_window(scorer, hosted)
+                    values.append(_scalar_from_window(scorer, hosted))
                     del hosted
                 else:
-                    value = _scalar_from_window(scorer, crop)
+                    values.append(_scalar_from_window(scorer, crop))
                     del crop
-                if best_value is None or value > best_value:
-                    best_value = value
-                    best_origin = (y, x)
-    if best_origin is None or best_value is None:
+    if len(values) != len(windows):
         raise RuntimeError("No regions to score.")
-    return best_origin, best_value
+    return values
 
 
-def _scalar_on_device(value: float, device: torch.device) -> torch.Tensor:
-    return torch.tensor(value, dtype=torch.float32).to(device=device)
+def _window_grid(images: torch.Tensor) -> list[tuple[int, int]]:
+    if images.ndim != 4:
+        raise ValueError(f"Expected NCHW, got {tuple(images.shape)}")
+    _batch, _, height, width = images.shape
+    windows = [(y, x) for y in region_origins(height) for x in region_origins(width)]
+    if not windows:
+        raise RuntimeError("No regions to score.")
+    return windows
+
+
+def window_logits(model: RealAiNet, images: torch.Tensor) -> torch.Tensor:
+    """Return every window logit. Shape is (N, windows).
+
+    `images` is (N, 4, H, W). Windows are forwarded one at a time and not
+    stacked. Validation and test score these logits as the samples. The
+    training loss does not. On DirectML the scan runs on CPU and the logits move back.
+    """
+    windows = _window_grid(images)
+    on_cpu = _score_windows_on_cpu(_parameter_device(model))
+    scorer = _cpu_scoring_model(model) if on_cpu else model
+    rows = []
+    try:
+        for index in range(images.shape[0]):
+            image = images[index]
+            values = _window_values(image, windows, scorer, on_cpu)
+            # Build on CPU, then move. DirectML rejects some constructors on its device.
+            rows.append(torch.tensor(values, dtype=torch.float32).to(device=image.device))
+        return torch.stack(rows)
+    finally:
+        if on_cpu:
+            del scorer
 
 
 def image_logits(model: RealAiNet, images: torch.Tensor) -> torch.Tensor:
     """Return the maximum window logit for each image.
 
-    `images` is (N, 4, H, W). Windows are forwarded one at a time and not
-    stacked. Validation, test, and prediction use this score, so one high
-    window makes the image AI. Training does not use this maximum.
-
-    On DirectML the scan runs on CPU and only the scalar maximum moves back.
+    Prediction of a later unseen photo uses this score, so one high window
+    makes the image AI. Validation and test score every window instead, and
+    training does not use this maximum. On DirectML the scan runs on CPU.
     """
-    if images.ndim != 4:
-        raise ValueError(f"Expected NCHW, got {tuple(images.shape)}")
-    batch, _, height, width = images.shape
-    windows = [(y, x) for y in region_origins(height) for x in region_origins(width)]
-    if not windows:
-        raise RuntimeError("No regions to score.")
-    on_cpu = _score_windows_on_cpu(_parameter_device(model))
-    scorer = _cpu_scoring_model(model) if on_cpu else model
-    scores = []
-    try:
-        for index in range(batch):
-            image = images[index]
-            _origin, value = _best_window(image, windows, scorer, on_cpu)
-            scores.append(_scalar_on_device(value, image.device))
-        return torch.stack(scores)
-    finally:
-        if on_cpu:
-            del scorer
+    return window_logits(model, images).amax(dim=1)
 
 
 def _backward_on_cpu(device: torch.device) -> bool:
