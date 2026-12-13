@@ -1,8 +1,8 @@
 """Predict one image with the checkpoint from train.py.
 
 Prints only a Korean label: 실사 or AI 생성.
-A later unseen photo is the maximum window logit. Validation and test score
-every window instead of that maximum.
+A later unseen photo is the maximum pixel logit. Validation and test score
+every pixel instead of that maximum.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ def predict_label(image_path: Path | str) -> str:
     """Return 실사 or AI 생성. predict.py and the notebook both use this.
 
     An unreadable file is skipped: its path is printed once and no label is returned.
-    The score is the maximum window logit, so one high window makes the photo AI.
+    The score is the maximum pixel logit, so one high pixel makes the photo AI.
     """
     path = Path(image_path).expanduser()
     if not path.is_file():

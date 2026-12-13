@@ -122,6 +122,29 @@ def border_feather_alpha(size: int, feather: int) -> torch.Tensor:
     return (dist / float(feather)).clamp(0, 1)
 
 
+def mixed_pixel_mask(alpha: torch.Tensor) -> torch.Tensor:
+    """1 where both photos contribute. Alpha 0 or 1 is one photo, so those pixels are 0."""
+    return ((alpha > 0) & (alpha < 1)).to(dtype=torch.float32)
+
+
+def blend_pixel_mask(size: int, feather: int) -> torch.Tensor:
+    """Pixel labels for a border blend. Same alpha as `blend_real_border`."""
+    return mixed_pixel_mask(border_feather_alpha(size, feather))
+
+
+def patch_pixel_mask(size: int, top: int, left: int, side: int, feather: int) -> torch.Tensor:
+    """Pixel labels for a feathered patch.
+
+    The mixed ring inside the patch is 1. The pure patch interior, the patch edge
+    where the base shows through, and every pixel outside the patch are 0.
+    """
+    if side < 1 or top < 0 or left < 0 or top + side > size or left + side > size:
+        raise ValueError(f"Patch {(top, left, side)} does not fit in {size}.")
+    mask = torch.zeros(size, size, dtype=torch.float32)
+    mask[top : top + side, left : left + side] = mixed_pixel_mask(border_feather_alpha(side, feather))
+    return mask
+
+
 def _edge_from_others(others: list[torch.Tensor]) -> torch.Tensor:
     """Photos that show through the border. Two extras blend by which edge is nearer."""
     if not others:
@@ -140,7 +163,10 @@ def _edge_from_others(others: list[torch.Tensor]) -> torch.Tensor:
 
 
 def blend_real_border(center: torch.Tensor, others: list[torch.Tensor], feather: int) -> torch.Tensor:
-    """Keep the center photo and fade only the border into the other RAISE photos."""
+    """Keep the center photo and fade only the border into the other RAISE photos.
+
+    Pixel labels use `mixed_pixel_mask` on this same alpha: 1 only where both photos contribute.
+    """
     edge = _edge_from_others(others)
     alpha = border_feather_alpha(center.shape[-1], feather)
     return center * alpha + edge * (1.0 - alpha)
@@ -164,7 +190,10 @@ def cover_with_patch(
     side: int,
     feather: int,
 ) -> torch.Tensor:
-    """Cover part of `base` with `source`, feathering only the patch border."""
+    """Cover part of `base` with `source`, feathering only the patch border.
+
+    Pixel labels use `patch_pixel_mask` on this same alpha.
+    """
     covered = base.clone()
     patch = source[:, top : top + side, left : left + side]
     alpha = border_feather_alpha(side, feather)
