@@ -193,7 +193,7 @@ def image_logits(model: RealAiNet, images: torch.Tensor) -> torch.Tensor:
 
     `images` is (N, 4, H, W). Windows are forwarded one at a time and not
     stacked. Validation, test, and prediction use this score, so one high
-    window makes the image AI. Training does not; each window is its own sample.
+    window makes the image AI. Training does not use this maximum.
 
     On DirectML the scan runs on CPU and only the scalar maximum moves back.
     """
@@ -248,14 +248,16 @@ def backward_window_samples(
     images: torch.Tensor,
     window_labels: torch.Tensor,
     criterion: nn.Module,
+    window_mask: torch.Tensor,
 ) -> float:
-    """Backward every 64px window as its own sample and return the mean loss.
+    """Backward each selected 64px window as its own sample and return the mean loss.
 
-    `window_labels` is (N, windows). This does not use the image-level maximum.
-    Gradients are divided by the number of windows so one optimizer step matches
-    a batched mean. On DirectML each window is forwarded on privateuseone
-    without a graph and backpropped on CPU. Other devices forward and backward
-    on the model device, still one window at a time.
+    `window_labels` and `window_mask` are (N, windows). A window enters the loss
+    only where the mask is true. This does not use the image-level maximum.
+    Gradients are divided by how many windows entered, so one optimizer step
+    matches a batched mean of those windows. On DirectML each selected window
+    is forwarded on privateuseone without a graph and backpropped on CPU. Other
+    devices forward and backward on the model device, still one window at a time.
     """
     if images.ndim != 4:
         raise ValueError(f"Expected NCHW, got {tuple(images.shape)}")
@@ -269,14 +271,25 @@ def backward_window_samples(
         raise ValueError(
             f"Expected window labels {(batch, len(windows))}, got {tuple(window_labels.shape)}"
         )
-    count = batch * len(windows)
+    mask = window_mask.detach().to(device="cpu", dtype=torch.bool)
+    if tuple(mask.shape) != (batch, len(windows)):
+        raise ValueError(
+            f"Expected window mask {(batch, len(windows))}, got {tuple(mask.shape)}"
+        )
+    chosen_per_image: list[list[int]] = []
+    for index in range(batch):
+        chosen_per_image.append(mask[index].nonzero(as_tuple=False).view(-1).tolist())
+    count = sum(len(chosen) for chosen in chosen_per_image)
+    if count == 0:
+        return 0.0
     replay_on_cpu = _backward_on_cpu(_parameter_device(model))
     cpu_model = _cpu_scoring_model(model) if replay_on_cpu else None
     total = 0.0
     try:
         for index in range(batch):
             image = images[index]
-            for window_index, (y, x) in enumerate(windows):
+            for window_index in chosen_per_image[index]:
+                y, x = windows[window_index]
                 crop = _one_window(image, y, x)
                 label = window_labels[index, window_index]
                 if replay_on_cpu:

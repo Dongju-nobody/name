@@ -110,6 +110,40 @@ def patch_window_labels(size: int, top: int, left: int, side: int, feather: int)
     return torch.tensor(labels, dtype=torch.float32)
 
 
+def balanced_window_mask(labels: torch.Tensor, rng: random.Random) -> torch.Tensor:
+    """Keep the same number of label-1 and label-0 windows.
+
+    That number is the smaller class count on this image. The larger class is
+    sampled without replacement. If either class has no windows, none are kept.
+    """
+    flat = labels.detach().reshape(-1).cpu()
+    positive = (flat >= 0.5).nonzero(as_tuple=False).view(-1).tolist()
+    negative = (flat < 0.5).nonzero(as_tuple=False).view(-1).tolist()
+    keep = min(len(positive), len(negative))
+    if len(positive) > keep:
+        positive = rng.sample(positive, keep)
+    if len(negative) > keep:
+        negative = rng.sample(negative, keep)
+    mask = torch.zeros(flat.numel(), dtype=torch.bool)
+    chosen = positive + negative
+    if chosen:
+        mask[chosen] = True
+    if int(mask.sum()) != 2 * keep:
+        raise RuntimeError("Balanced window mask did not keep an equal count.")
+    return mask.reshape(labels.shape)
+
+
+def loss_window_masks(
+    window_labels: torch.Tensor, indices: torch.Tensor, epoch: int
+) -> torch.Tensor:
+    """One balanced mask per training image. The next epoch draws the larger class again."""
+    masks = []
+    for row, index in zip(window_labels, indices.tolist()):
+        rng = random.Random(f"{SEED}:loss-windows:{epoch}:{int(index)}")
+        masks.append(balanced_window_mask(row, rng))
+    return torch.stack(masks)
+
+
 def set_seed(seed: int = SEED) -> None:
     random.seed(seed)
     np.random.seed(seed)
@@ -258,12 +292,12 @@ class MixedSamples(Dataset):
     def __len__(self) -> int:
         return len(self.samples)
 
-    def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
         kind, source_index = self.samples[index]
         if kind == "false":
             # Untouched cached tensor. This photo is not an ingredient in a true mix.
             tensor = load_input(self.false_paths[source_index])
-            return tensor, torch.tensor(REAL_LABEL), real_window_labels(int(tensor.shape[-1]))
+            return tensor, torch.tensor(REAL_LABEL), real_window_labels(int(tensor.shape[-1])), index
         rng = mix_rng(self.split, index, self.epoch)
         feather = rng.randint(FEATHER_MIN, FEATHER_MAX)
         if kind == "blend":
@@ -279,7 +313,7 @@ class MixedSamples(Dataset):
             top, left, side = draw_patch(rng, base.shape[-1], feather)
             mixed = cover_with_patch(base, source, top, left, side, feather)
             window_labels = patch_window_labels(int(mixed.shape[-1]), top, left, side, feather)
-        return high_frequency_residual(mixed), torch.tensor(AI_LABEL), window_labels
+        return high_frequency_residual(mixed), torch.tensor(AI_LABEL), window_labels, index
 
 
 def make_loader(
@@ -356,16 +390,22 @@ def train_one_epoch(
     total_loss = 0.0
     total_count = 0
     non_blocking = non_blocking_for(device)
-    for inputs, _image_labels, window_labels in loader:
+    for inputs, _image_labels, window_labels, indices in loader:
+        # Redraw which windows of the larger class enter the loss this epoch.
+        window_mask = loss_window_masks(window_labels, indices, epoch)
+        count = int(window_mask.sum().item())
+        if count == 0:
+            continue
         inputs = inputs.to(device, non_blocking=non_blocking)
         window_labels = window_labels.to(device, non_blocking=non_blocking)
         optimizer.zero_grad(set_to_none=True)
-        # Each window is one sample. On DirectML its backward runs on CPU.
-        loss_value = backward_window_samples(model, inputs, window_labels, criterion)
+        # Selected windows only. On DirectML their backward runs on CPU.
+        loss_value = backward_window_samples(model, inputs, window_labels, criterion, window_mask)
         optimizer.step()
-        count = int(window_labels.shape[0] * window_labels.shape[1])
         total_loss += loss_value * count
         total_count += count
+    if total_count == 0:
+        raise RuntimeError("Training loss had no windows.")
     return total_loss / total_count
 
 
@@ -385,7 +425,7 @@ def evaluate(
         "real_as_ai": 0,
     }
     non_blocking = non_blocking_for(device)
-    for inputs, labels, _window_labels in loader:
+    for inputs, labels, _window_labels, _indices in loader:
         inputs = inputs.to(device, non_blocking=non_blocking)
         labels = labels.to(device, non_blocking=non_blocking)
         logits = image_logits(model, inputs)
@@ -439,8 +479,10 @@ def run_training(real_dir: Path | str, ai_dir: Path | str) -> None:
         flush=True,
     )
     print(
-        f"region: {REGION_SIZE} stride {REGION_STRIDE}; train on each window; "
-        "boundary windows are 1; val/test image score is the max window logit",
+        f"region: {REGION_SIZE} stride {REGION_STRIDE}; boundary windows are 1; "
+        "train loss keeps min(label-1, label-0) windows of each class per image "
+        "and redraws the larger class each epoch; "
+        "val/test/predict image score is the max window logit over every window",
         flush=True,
     )
 
